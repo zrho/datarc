@@ -61,7 +61,9 @@ on these errors.
 
 The owner implements `Clone` even if its fields don't. `ptr_eq` checks whether
 two owners share an allocation. Dropping the last owner frees the allocation
-unless the record uses [static storage](#static-storage).
+unless the record uses [static storage](#static-storage) or its owner count
+has reached `u32::MAX`. At that limit, the allocation becomes permanent.
+Dropping all owners leaves the record and its fields intact.
 
 ## Enums
 

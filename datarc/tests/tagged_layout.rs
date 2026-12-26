@@ -4,7 +4,7 @@ use datarc::{Tag, TagRepr, TaggedRecord};
 use std::alloc::Layout;
 use std::cell::Cell;
 use std::mem::{align_of, size_of};
-use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::AtomicU32;
 
 #[datarc::record]
 struct UnrelatedEmpty {}
@@ -79,7 +79,6 @@ fn capture_layout<T>(build: impl FnOnce(&mut dyn FnMut(Layout) -> *mut u8) -> T)
 #[test]
 fn tagged_allocation_layouts_avoid_unnecessary_padding_and_alignment() {
     let word = size_of::<usize>();
-    let word_align = align_of::<usize>();
 
     // Pointer-sized handles and Options.
     assert_eq!(size_of::<Compact>(), word);
@@ -88,34 +87,34 @@ fn tagged_allocation_layouts_avoid_unnecessary_padding_and_alignment() {
 
     // Plain records need only the reference count and the natural payload layout.
     let unrelated_empty = capture_layout(|a| unsafe { UnrelatedEmpty::new_static(a) });
-    assert_eq!(unrelated_empty, Layout::new::<AtomicUsize>());
+    assert_eq!(unrelated_empty, Layout::new::<AtomicU32>());
     let unrelated_u64 = capture_layout(|a| unsafe { UnrelatedU64::new_static(a, 1) });
-    let (expected, _) = Layout::new::<AtomicUsize>()
+    let (expected, _) = Layout::new::<AtomicU32>()
         .extend(Layout::new::<u64>())
         .unwrap();
     assert_eq!(unrelated_u64, expected.pad_to_align());
 
     let unit_layout = capture_layout(|a| unsafe { CompactUnit::new_static(a) });
-    assert_eq!(unit_layout.align(), word_align);
-    assert_eq!(unit_layout.size(), 2 * word);
+    assert_eq!(unit_layout.align(), align_of::<AtomicU32>());
+    assert_eq!(unit_layout.size(), 8);
 
     // On 64-bit targets, verify exact tight packing of small fields & lengths after u8 tag.
     if word == 8 {
-        // count(8) + tag(1) + pad(3) + i32(4) + hash(8) = 24 bytes (align 8), not 32 or 48.
+        // count(4) + tag(1) + pad(3) + i32(4) + pad(4) + hash(8).
         let int_layout = capture_layout(|a| unsafe { CompactInt::new_static(a, 42) });
         assert_eq!(int_layout.align(), 8);
         assert_eq!(int_layout.size(), 24);
 
-        // count(8) + tag(1) + pad(1) + len_u16(2) + pad(4) + hash(8) = 24 bytes (align 8).
+        // count(4) + tag(1) + pad(1) + len_u16(2) + hash(8).
         let ident_layout = capture_layout(|a| unsafe { CompactIdent::new_static(a, "") });
         assert_eq!(ident_layout.align(), 8);
-        assert_eq!(ident_layout.size(), 24);
+        assert_eq!(ident_layout.size(), 16);
 
-        // count(8) + tag(1) + pad(1) + len_u16(2) + pad(4) + callee(8) + hash(8) = 32 bytes (align 8).
+        // count(4) + tag(1) + pad(1) + len_u16(2) + callee(8) + hash(8).
         let dummy = Compact::from(CompactUnit::new());
         let call_layout = capture_layout(|a| unsafe { CompactCall::new_static(a, dummy, []) });
         assert_eq!(call_layout.align(), 8);
-        assert_eq!(call_layout.size(), 32);
+        assert_eq!(call_layout.size(), 24);
     }
 
     // High-alignment payload fields still align properly and keep tag at HEADER_OFFSET.
@@ -153,10 +152,14 @@ macro_rules! check_width {
                 let ptr = rec.into_raw();
                 // SAFETY: ptr points to a live allocation of Rec with count=1 and tag=Rec.
                 unsafe {
-                    let count = (&*ptr.cast::<AtomicUsize>().as_ptr())
+                    let count = (&*ptr.cast::<AtomicU32>().as_ptr())
                         .load(std::sync::atomic::Ordering::Relaxed);
                     assert_eq!(count, 1);
                     let offset = <<EnumTag as Tag>::Repr as TagRepr>::HEADER_OFFSET;
+                    let (_, expected) = Layout::new::<AtomicU32>()
+                        .extend(Layout::new::<$repr>())
+                        .unwrap();
+                    assert_eq!(offset, expected);
                     let raw_tag = ptr.cast::<u8>().add(offset).cast::<$repr>().read();
                     assert_eq!(raw_tag, EnumTag::Rec as $repr);
                     let restored = Rec::from_raw(ptr);

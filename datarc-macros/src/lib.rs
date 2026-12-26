@@ -9,6 +9,7 @@ use syn::{parse_macro_input, spanned::Spanned, Fields, Index, ItemStruct, Type};
 
 mod packed;
 mod record;
+mod tagged;
 mod traits;
 
 /// Generate an inline shared record from a named-field declaration.
@@ -29,6 +30,22 @@ pub fn packed(args: TokenStream, item: TokenStream) -> TokenStream {
     packed::expand(args, item)
         .unwrap_or_else(syn::Error::into_compile_error)
         .into()
+}
+
+/// Generate an allocation-tagged pointer-sized enum handle, owning enum,
+/// borrowed enum, and discriminant enum.
+#[proc_macro_attribute]
+pub fn tagged(args: TokenStream, item: TokenStream) -> TokenStream {
+    let args = proc_macro2::TokenStream::from(args);
+    let item = parse_macro_input!(item as syn::ItemEnum);
+    tagged::expand(args, item)
+        .unwrap_or_else(syn::Error::into_compile_error)
+        .into()
+}
+
+struct TagConfig {
+    enum_path: syn::Path,
+    variant_path: syn::Path,
 }
 
 struct Field {
@@ -139,10 +156,30 @@ fn check_attr(attr: &syn::Attribute) -> syn::Result<()> {
     }
 }
 
+fn length_bucket(ty: &Type) -> u8 {
+    let Type::Path(path) = ty else {
+        unreachable!("validated length type")
+    };
+    if path.path.is_ident("u8") {
+        0
+    } else if path.path.is_ident("u16") {
+        1
+    } else if path.path.is_ident("u32") {
+        2
+    } else if path.path.is_ident("usize") {
+        3
+    } else if path.path.is_ident("u64") {
+        4
+    } else {
+        5
+    }
+}
+
 /// Generate a shared owner from a direct-field declaration.
 fn generate_owner(
     item: ItemStruct,
     hash_config: Option<(TokenStream2, TokenStream2)>,
+    tag_config: Option<TagConfig>,
 ) -> syn::Result<TokenStream2> {
     let (hash_field, hash_init, hash_where, hash_compute, hash_accessor) = match hash_config {
         Some((bound, compute)) => (
@@ -261,6 +298,34 @@ fn generate_owner(
     let many_types: Vec<_> = many.iter().map(|f| &f.ty).collect();
     let length_types: Vec<_> = many.iter().map(|f| f.length.as_ref().unwrap()).collect();
     let many_indices: Vec<_> = many.iter().map(|f| &f.slot).collect();
+    let len_fields: Vec<_> = many
+        .iter()
+        .map(|f| format_ident!("__len_{}", f.slot.index))
+        .collect();
+    let mut bucketed_lens: Vec<_> = many
+        .iter()
+        .zip(&len_fields)
+        .map(|(f, ident)| {
+            let ty = f.length.as_ref().unwrap();
+            (length_bucket(ty), f.slot.index, ident, ty)
+        })
+        .collect();
+    bucketed_lens.sort_by_key(|(bucket, idx, _, _)| (*bucket, *idx));
+    let small_len_decls: Vec<_> = bucketed_lens
+        .iter()
+        .filter(|(bucket, _, _, _)| *bucket <= 2)
+        .map(|(_, _, ident, ty)| quote!(#ident: #ty,))
+        .collect();
+    let medium_len_decls: Vec<_> = bucketed_lens
+        .iter()
+        .filter(|(bucket, _, _, _)| *bucket == 3 || *bucket == 4)
+        .map(|(_, _, ident, ty)| quote!(#ident: #ty,))
+        .collect();
+    let large_len_decls: Vec<_> = bucketed_lens
+        .iter()
+        .filter(|(bucket, _, _, _)| *bucket == 5)
+        .map(|(_, _, ident, ty)| quote!(#ident: #ty,))
+        .collect();
     let inputs: Vec<_> = (0..fields.len())
         .map(|i| traits::fresh_ident(generics, &format!("__datarc_input_{i}")))
         .collect();
@@ -274,6 +339,10 @@ fn generate_owner(
         }
         candidate
     };
+    let len_vars: Vec<_> = many
+        .iter()
+        .map(|f| fresh_ident(&format!("__datarc_len_{}", f.slot.index)))
+        .collect();
     let names: Vec<_> = fields
         .iter()
         .map(|f| {
@@ -340,18 +409,22 @@ fn generate_owner(
                 #vis fn #ident(&self) -> &#ty { &self.__datarc.get().__values.#slot }
             }
         } else {
-            let preceding_arrays = many.iter().take(slot.index as usize).map(|preceding| {
-                let preceding_ty = &preceding.ty;
-                let preceding_slot = &preceding.slot;
-                quote! {
-                    let __align = ::std::mem::align_of::<#preceding_ty>();
-                    let __offset = __offset.wrapping_add(__align - 1) & !(__align - 1);
-                    let __offset = __offset.wrapping_add(
-                        (__header.__lengths.#preceding_slot as usize)
-                            .wrapping_mul(::std::mem::size_of::<#preceding_ty>())
-                    );
-                }
-            });
+            let len_field = &len_fields[slot.index as usize];
+            let preceding_arrays = many
+                .iter()
+                .zip(&len_fields)
+                .take(slot.index as usize)
+                .map(|(preceding, preceding_len)| {
+                    let preceding_ty = &preceding.ty;
+                    quote! {
+                        let __align = ::std::mem::align_of::<#preceding_ty>();
+                        let __offset = __offset.wrapping_add(__align - 1) & !(__align - 1);
+                        let __offset = __offset.wrapping_add(
+                            (__header.#preceding_len as usize)
+                                .wrapping_mul(::std::mem::size_of::<#preceding_ty>())
+                        );
+                    }
+                });
             let (view_type, view) = if f.string {
                 (
                     quote!(str),
@@ -380,7 +453,7 @@ fn generate_owner(
                     unsafe {
                         let __slice = ::std::slice::from_raw_parts(
                             self.__datarc.as_ptr().cast::<u8>().add(__offset).cast::<#ty>(),
-                            __header.__lengths.#slot as usize,
+                            __header.#len_field as usize,
                         );
                         #view
                     }
@@ -437,18 +510,22 @@ fn generate_owner(
                 }
             }
         } else {
-            let preceding_arrays = many.iter().take(slot.index as usize).map(|preceding| {
-                let ty = &preceding.ty;
-                let slot = &preceding.slot;
-                quote! {
-                    let __align = ::std::mem::align_of::<#ty>();
-                    let __offset = __offset.wrapping_add(__align - 1) & !(__align - 1);
-                    let __offset = __offset.wrapping_add(
-                        (__header.__lengths.#slot as usize)
-                            .wrapping_mul(::std::mem::size_of::<#ty>())
-                    );
-                }
-            });
+            let len_field = &len_fields[slot.index as usize];
+            let preceding_arrays = many
+                .iter()
+                .zip(&len_fields)
+                .take(slot.index as usize)
+                .map(|(preceding, preceding_len)| {
+                    let ty = &preceding.ty;
+                    quote! {
+                        let __align = ::std::mem::align_of::<#ty>();
+                        let __offset = __offset.wrapping_add(__align - 1) & !(__align - 1);
+                        let __offset = __offset.wrapping_add(
+                            (__header.#preceding_len as usize)
+                                .wrapping_mul(::std::mem::size_of::<#ty>())
+                        );
+                    }
+                });
             let (view_type, view) = if f.string {
                 (
                     quote!(str),
@@ -470,7 +547,7 @@ fn generate_owner(
                     #(#preceding_arrays)*
                     let __align = ::std::mem::align_of::<#ty>();
                     let __offset = __offset.wrapping_add(__align - 1) & !(__align - 1);
-                    let __length = __header.__lengths.#slot as usize;
+                    let __length = __header.#len_field as usize;
                     // SAFETY: construction validated the offset and immutable
                     // length. make_mut ensures exclusive, non-static storage;
                     // the slice borrow prevents access through this owner.
@@ -506,6 +583,92 @@ fn generate_owner(
             ::std::mem::forget(__tails);
         }
     };
+    let (
+        storage_repr,
+        tag_field,
+        tag_init,
+        tag_layout_assert,
+        tag_layout_trigger,
+        tag_const_assert,
+        pointer_trait_impl,
+    ) = match tag_config {
+        Some(TagConfig {
+            enum_path,
+            variant_path,
+        }) => {
+            let top_level_assert = generics.params.is_empty().then(|| {
+                quote! {
+                    const _: () = <#storage>::__DATARC_ASSERT_TAG_LAYOUT;
+                }
+            });
+            (
+                quote!(#[repr(C)]),
+                quote!(__tag: #enum_path,),
+                quote!(__tag: #variant_path,),
+                quote! {
+                    const __DATARC_ASSERT_TAG_LAYOUT: () = {
+                        ::std::assert!(::std::mem::offset_of!(Self, __count) == 0);
+                        ::std::assert!(
+                            ::std::mem::offset_of!(Self, __tag)
+                                == <<#enum_path as #runtime::Tag>::Repr as #runtime::TagRepr>::HEADER_OFFSET
+                        );
+                    };
+                },
+                quote!(let () = Self::__DATARC_ASSERT_TAG_LAYOUT;),
+                quote!(#top_level_assert),
+                quote! {
+                    // SAFETY: #name is #[repr(transparent)] over Shared<Storage>, which
+                    // is #[repr(transparent)] over NonNull<Storage>. Storage is #[repr(C)]
+                    // starting with RefCount at offset 0 and immutable #enum_path at
+                    // HEADER_OFFSET, initialized to #variant_path before publication.
+                    unsafe impl #impl_generics #runtime::TaggedRecord for #name #ty_generics #where_clause {
+                        type Tag = #enum_path;
+                        const TAG: Self::Tag = #variant_path;
+
+                        fn into_raw(self) -> ::std::ptr::NonNull<()> {
+                            self.__datarc.into_raw().cast()
+                        }
+
+                        unsafe fn from_raw(__ptr: ::std::ptr::NonNull<()>) -> Self {
+                            Self {
+                                // SAFETY: caller transfers a live strong unit for this owner.
+                                __datarc: unsafe { #runtime::__private::Shared::from_raw(__ptr.cast()) },
+                            }
+                        }
+
+                        unsafe fn drop_last(__ptr: ::std::ptr::NonNull<()>) {
+                            // SAFETY: caller released the final strong reference to non-static storage.
+                            unsafe { #runtime::__private::drop_last::<#storage #ty_generics>(__ptr.cast()) };
+                        }
+                    }
+                },
+            )
+        }
+        None => (
+            quote!(#[repr(C, align(16))]),
+            quote!(),
+            quote!(),
+            quote!(),
+            quote!(),
+            quote!(),
+            quote! {
+                // SAFETY: Shared transfers one strong unit; the storage header has
+                // alignment at least 16 and reconstruction preserves its provenance.
+                unsafe impl #impl_generics #runtime::PackedPointer for #name #ty_generics #where_clause {
+                    fn into_raw(self) -> ::std::ptr::NonNull<()> {
+                        self.__datarc.into_raw().cast()
+                    }
+
+                    unsafe fn from_raw(__ptr: ::std::ptr::NonNull<()>) -> Self {
+                        Self {
+                            // SAFETY: caller transfers a live strong unit for this owner.
+                            __datarc: unsafe { #runtime::__private::Shared::from_raw(__ptr.cast()) },
+                        }
+                    }
+                }
+            },
+        ),
+    };
     Ok(quote! {
         #(#attrs)*
         #[repr(transparent)]
@@ -515,19 +678,25 @@ fn generate_owner(
 
         #[doc(hidden)]
         #[allow(non_camel_case_types)]
-        #[repr(C, align(16))]
+        #storage_repr
         struct #storage #generics #where_clause {
             __count: #runtime::__private::RefCount,
-            #hash_field
-            __lengths: (#(#length_types,)*),
+            #tag_field
+            #(#small_len_decls)*
             __values: (#(#once_types,)*),
+            #(#medium_len_decls)*
+            #hash_field
+            #(#large_len_decls)*
             __marker: ::std::marker::PhantomData<(#(#many_types,)*)>,
         }
 
         impl #impl_generics #storage #ty_generics #where_clause {
+            #tag_layout_assert
+
             fn __datarc_layout(__lengths: [usize; #many_count])
                 -> ::std::result::Result<(::std::alloc::Layout, [usize; #many_count]), #runtime::BuildError>
             {
+                #tag_layout_trigger
                 let __layout = ::std::alloc::Layout::new::<Self>();
                 #(
                     let __tail = ::std::alloc::Layout::array::<#many_types>(__lengths[#many_indices])
@@ -539,18 +708,20 @@ fn generate_owner(
             }
         }
 
+        #tag_const_assert
+
         // SAFETY: the header owns the count, fixed values, and immutable lengths;
         // PhantomData includes all tail types in Send/Sync and drop checking.
         unsafe impl #impl_generics #runtime::__private::Storage for #storage #ty_generics #where_clause {
             fn ref_count(&self) -> &#runtime::__private::RefCount { &self.__count }
             fn layout(&self) -> ::std::alloc::Layout {
-                Self::__datarc_layout([#(self.__lengths.#many_indices as usize,)*])
+                Self::__datarc_layout([#(self.#len_fields as usize,)*])
                     .expect("validated datarc layout").0
             }
             unsafe fn drop_tail(__ptr: *mut Self) {
                 // SAFETY: caller is the last strong owner of initialized storage.
                 unsafe {
-                    let __lengths = [#((*__ptr).__lengths.#many_indices as usize,)*];
+                    let __lengths = [#((*__ptr).#len_fields as usize,)*];
                     let (_, __offsets) = Self::__datarc_layout(__lengths).expect("validated datarc layout");
                     // Tuple drop glue destroys later tails even if an earlier
                     // element's destructor unwinds.
@@ -639,13 +810,14 @@ fn generate_owner(
                 let (#(#inputs,)*) = (#(#names,)*);
                 #(#prepare_tails)*
                 let __reported_lengths = [#(::std::iter::ExactSizeIterator::len(&#many_inputs),)*];
-                let __lengths: (#(#length_types,)*) = (#(
-                    <#length_types as ::std::convert::TryFrom<usize>>::try_from(__reported_lengths[#many_indices])
-                        .map_err(|_| #runtime::BuildError::LengthOverflow {
-                            field: stringify!(#length_names), len: __reported_lengths[#many_indices],
-                            length_type: stringify!(#length_types),
-                        })?,
-                )*);
+                #(
+                    let #len_vars: #length_types =
+                        <#length_types as ::std::convert::TryFrom<usize>>::try_from(__reported_lengths[#many_indices])
+                            .map_err(|_| #runtime::BuildError::LengthOverflow {
+                                field: stringify!(#length_names), len: __reported_lengths[#many_indices],
+                                length_type: stringify!(#length_types),
+                            })?;
+                )*
                 let (__layout, __offsets) = #storage_expr ::__datarc_layout(__reported_lengths)?;
                 let __allocation = #allocator(__layout);
                 // SAFETY: header initialization cannot unwind. Install its
@@ -653,9 +825,10 @@ fn generate_owner(
                 unsafe {
                     __allocation.cast::<#storage #ty_generics>().as_ptr().write(#storage {
                         __count: #runtime::__private::RefCount::default(),
-                        #hash_init
-                        __lengths,
+                        #tag_init
+                        #(#len_fields: #len_vars,)*
                         __values: (#(#once_inputs,)*),
+                        #hash_init
                         __marker: ::std::marker::PhantomData,
                     });
                 }
@@ -690,20 +863,7 @@ fn generate_owner(
             #(#mutable_accessors)*
         }
 
-        // SAFETY: Shared transfers one strong unit; the storage header has
-        // alignment at least 16 and reconstruction preserves its provenance.
-        unsafe impl #impl_generics #runtime::PackedPointer for #name #ty_generics #where_clause {
-            fn into_raw(self) -> ::std::ptr::NonNull<()> {
-                self.__datarc.into_raw().cast()
-            }
-
-            unsafe fn from_raw(__ptr: ::std::ptr::NonNull<()>) -> Self {
-                Self {
-                    // SAFETY: caller transfers a live strong unit for this owner.
-                    __datarc: unsafe { #runtime::__private::Shared::from_raw(__ptr.cast()) },
-                }
-            }
-        }
+        #pointer_trait_impl
 
         impl #impl_generics ::std::clone::Clone for #name #ty_generics #where_clause {
             fn clone(&self) -> Self { Self { __datarc: self.__datarc.clone() } }

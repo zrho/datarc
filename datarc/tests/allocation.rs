@@ -177,3 +177,60 @@ fn packing_inspecting_cloning_and_unpacking_do_not_allocate() {
     COUNT.with(|b| b.set(false));
     assert_eq!(DEALLOCATIONS.with(Cell::get), 1);
 }
+
+#[datarc::record(tag = TaggedValueTag::Item)]
+struct TaggedItem {
+    id: u64,
+    #[datarc(len = u8)]
+    bytes: [u8],
+}
+
+#[datarc::record(tag = TaggedValueTag::Other)]
+struct TaggedOther {
+    value: u32,
+}
+
+#[datarc::tagged]
+enum TaggedValue {
+    Unit,
+    Item(TaggedItem),
+    Other(TaggedOther),
+}
+
+/// Checks that tagged enum conversions, borrowed inspection, TryFrom, cloning,
+/// and unit variant construction perform zero allocations, and final drop frees once.
+#[test]
+fn tagged_conversions_inspection_cloning_and_unit_do_not_allocate() {
+    let item = TaggedItem::new(9, [1, 2, 3]);
+    ALLOCATIONS.with(|n| n.set(0));
+    DEALLOCATIONS.with(|n| n.set(0));
+
+    COUNT.with(|b| b.set(true));
+    let unit = TaggedValue::from(TaggedValueEnum::Unit);
+    assert_eq!(unit.tag(), TaggedValueTag::Unit);
+    let unit_clone = unit.clone();
+    drop(unit);
+    drop(unit_clone);
+
+    let tagged: TaggedValue = item.into();
+    assert_eq!(tagged.tag(), TaggedValueTag::Item);
+    let bytes: &[u8] = match tagged.as_enum() {
+        TaggedValueRef::Item(r) => r.bytes(),
+        _ => unreachable!(),
+    };
+    assert_eq!(bytes, &[1, 2, 3]);
+    let tagged = TaggedOther::try_from(tagged).err().unwrap();
+    let cloned = tagged.clone();
+    let owned: TaggedValueEnum = tagged.into_enum();
+    let tagged_again: TaggedValue = owned.into();
+    drop(cloned);
+    let restored: TaggedItem = TaggedItem::try_from(tagged_again).ok().unwrap();
+    COUNT.with(|b| b.set(false));
+    assert_eq!(ALLOCATIONS.with(Cell::get), 0);
+    assert_eq!(DEALLOCATIONS.with(Cell::get), 0);
+
+    COUNT.with(|b| b.set(true));
+    drop(restored);
+    COUNT.with(|b| b.set(false));
+    assert_eq!(DEALLOCATIONS.with(Cell::get), 1);
+}

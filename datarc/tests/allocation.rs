@@ -149,35 +149,6 @@ fn record_construction_allocates_once_and_getters_do_not_allocate() {
     assert_eq!(DEALLOCATIONS.with(Cell::get), 1);
 }
 
-#[datarc::packed]
-enum PackedValue {
-    Record(Record),
-}
-
-/// Checks that enum packing, inspection, cloning, and unpacking allocate nothing, and
-/// the final owner releases the record.
-#[test]
-fn packing_inspecting_cloning_and_unpacking_do_not_allocate() {
-    let record = Record::new(7, [1, 2], [3, 4]);
-    ALLOCATIONS.with(|n| n.set(0));
-    DEALLOCATIONS.with(|n| n.set(0));
-    COUNT.with(|b| b.set(true));
-    let packed = PackedValuePacked::from(PackedValue::Record(record));
-    packed.with_enum(|value| match value {
-        PackedValue::Record(record) => assert_eq!(*record.id(), 7),
-    });
-    let clone = packed.clone();
-    drop(packed);
-    let unpacked = clone.into_enum();
-    COUNT.with(|b| b.set(false));
-    assert_eq!(ALLOCATIONS.with(Cell::get), 0);
-    assert_eq!(DEALLOCATIONS.with(Cell::get), 0);
-    COUNT.with(|b| b.set(true));
-    drop(unpacked);
-    COUNT.with(|b| b.set(false));
-    assert_eq!(DEALLOCATIONS.with(Cell::get), 1);
-}
-
 #[datarc::record(tag = TaggedValueTag::Item)]
 struct TaggedItem {
     id: u64,
@@ -214,11 +185,12 @@ fn tagged_conversions_inspection_cloning_and_unit_do_not_allocate() {
 
     let tagged: TaggedValue = item.into();
     assert_eq!(tagged.tag(), TaggedValueTag::Item);
-    let bytes: &[u8] = match tagged.as_enum() {
-        TaggedValueRef::Item(r) => r.bytes(),
+    tagged.with_enum(|value| match value {
+        TaggedValueEnum::Item(r) => assert_eq!(*r.id(), 9),
         _ => unreachable!(),
-    };
-    assert_eq!(bytes, &[1, 2, 3]);
+    });
+    let item = <&TaggedItem>::try_from(&tagged).unwrap();
+    assert_eq!(item.bytes(), &[1, 2, 3]);
     let tagged = TaggedOther::try_from(tagged).err().unwrap();
     let cloned = tagged.clone();
     let owned: TaggedValueEnum = tagged.into_enum();

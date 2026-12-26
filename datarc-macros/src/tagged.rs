@@ -1,8 +1,8 @@
 use proc_macro2::{Literal, TokenStream};
 use quote::{format_ident, quote};
 use syn::{
-    punctuated::Punctuated, spanned::Spanned, Fields, GenericParam, Ident, ItemEnum, Lifetime,
-    LifetimeParam, Path, Token, Type,
+    punctuated::Punctuated, spanned::Spanned, Fields, GenericParam, Ident, ItemEnum, LifetimeParam,
+    Path, Token, Type,
 };
 
 struct VariantSpec<'a> {
@@ -18,13 +18,19 @@ fn repr_max_variants(repr: &Ident) -> Option<usize> {
     } else if repr == "u16" {
         Some(usize::from(u16::MAX) + 1)
     } else if repr == "u32" {
-        u32::MAX.try_into().ok().and_then(|n: usize| n.checked_add(1))
+        u32::MAX
+            .try_into()
+            .ok()
+            .and_then(|n: usize| n.checked_add(1))
     } else {
         None
     }
 }
 
-fn parse_derives(attrs: &[syn::Attribute], derives: &mut Vec<String>) -> syn::Result<Vec<syn::Attribute>> {
+fn parse_derives(
+    attrs: &[syn::Attribute],
+    derives: &mut Vec<String>,
+) -> syn::Result<Vec<syn::Attribute>> {
     let mut kept = Vec::new();
     for attr in attrs {
         if attr.path().is_ident("datarc") {
@@ -82,7 +88,6 @@ pub(super) fn expand(args: TokenStream, item: ItemEnum) -> syn::Result<TokenStre
 
     let mut repr_ty: Option<Ident> = None;
     let mut owned_name: Option<Ident> = None;
-    let mut borrowed_name: Option<Ident> = None;
     let mut tag_name: Option<Ident> = None;
     let mut ptr_eq_shortcut = false;
 
@@ -131,11 +136,6 @@ pub(super) fn expand(args: TokenStream, item: ItemEnum) -> syn::Result<TokenStre
                     return Err(meta.error("specify `owned` only once"));
                 }
                 owned_name = Some(meta.value()?.parse::<Ident>()?);
-            } else if meta.path.is_ident("borrowed") {
-                if borrowed_name.is_some() {
-                    return Err(meta.error("specify `borrowed` only once"));
-                }
-                borrowed_name = Some(meta.value()?.parse::<Ident>()?);
             } else if meta.path.is_ident("tag") {
                 if tag_name.is_some() {
                     return Err(meta.error("specify `tag` only once"));
@@ -155,7 +155,7 @@ pub(super) fn expand(args: TokenStream, item: ItemEnum) -> syn::Result<TokenStre
                 })?;
             } else {
                 return Err(meta.error(
-                    "expected `repr = <unsigned integer type>`, `owned = Ident`, `borrowed = Ident`, `tag = Ident`, or `eq(ptr_eq)`",
+                    "expected `repr = <unsigned integer type>`, `owned = Ident`, `tag = Ident`, or `eq(ptr_eq)`",
                 ));
             }
             Ok(())
@@ -175,15 +175,9 @@ pub(super) fn expand(args: TokenStream, item: ItemEnum) -> syn::Result<TokenStre
     let vis = &item.vis;
     let repr_ty = repr_ty.unwrap_or_else(|| format_ident!("u8"));
     let owned_name = owned_name.unwrap_or_else(|| format_ident!("{name}Enum"));
-    let borrowed_name = borrowed_name.unwrap_or_else(|| format_ident!("{name}Ref"));
     let tag_name = tag_name.unwrap_or_else(|| format_ident!("{name}Tag"));
 
-    let generated_names = [
-        ("handle", name),
-        ("owned", &owned_name),
-        ("borrowed", &borrowed_name),
-        ("tag", &tag_name),
-    ];
+    let generated_names = [("handle", name), ("owned", &owned_name), ("tag", &tag_name)];
     for i in 0..generated_names.len() {
         for j in (i + 1)..generated_names.len() {
             if generated_names[i].1 == generated_names[j].1 {
@@ -229,11 +223,7 @@ pub(super) fn expand(args: TokenStream, item: ItemEnum) -> syn::Result<TokenStre
     let mut finder = FindSelf(None);
     syn::visit::Visit::visit_generics(&mut finder, &item.generics);
 
-    let type_param_idents: Vec<&Ident> = item
-        .generics
-        .type_params()
-        .map(|p| &p.ident)
-        .collect();
+    let type_param_idents: Vec<&Ident> = item.generics.type_params().map(|p| &p.ident).collect();
 
     let mut variants = Vec::with_capacity(item.variants.len());
     let mut seen_record_types: Vec<String> = Vec::new();
@@ -318,8 +308,7 @@ pub(super) fn expand(args: TokenStream, item: ItemEnum) -> syn::Result<TokenStre
 
     let runtime = super::runtime_path();
 
-    // Generics setup for handle, owned enum, and borrowed enum.
-    let owned_generics = item.generics.clone();
+    let owned_generics = &item.generics;
     let (owned_imp, owned_args, owned_bounds) = owned_generics.split_for_impl();
 
     let mut handle_generics = item.generics.clone();
@@ -333,48 +322,21 @@ pub(super) fn expand(args: TokenStream, item: ItemEnum) -> syn::Result<TokenStre
     }
     let (handle_imp, handle_args, handle_bounds) = handle_generics.split_for_impl();
 
-    let ref_lifetime = if item.generics.lifetimes().any(|l| l.lifetime.ident == "a") {
-        super::traits::fresh_lifetime(&item.generics, "__datarc_ref")
-    } else {
-        Lifetime::new("'a", proc_macro2::Span::call_site())
+    // Borrowed TryFrom ties the record reference to its handle or owning enum.
+    let ref_lifetime = super::traits::fresh_lifetime(owned_generics, "__datarc_ref");
+    let with_borrow = |generics: &syn::Generics| {
+        let mut g = generics.clone();
+        g.params.insert(
+            0,
+            GenericParam::Lifetime(LifetimeParam::new(ref_lifetime.clone())),
+        );
+        g
     };
-
-    let mut borrowed_generics = item.generics.clone();
-    borrowed_generics
-        .params
-        .insert(0, GenericParam::Lifetime(LifetimeParam::new(ref_lifetime.clone())));
-    let (borrowed_imp, borrowed_args, borrowed_bounds) = borrowed_generics.split_for_impl();
-
-    let mut borrowed_handle_generics = handle_generics.clone();
-    borrowed_handle_generics
-        .params
-        .insert(0, GenericParam::Lifetime(LifetimeParam::new(ref_lifetime.clone())));
-    let (borrowed_handle_imp, _, borrowed_handle_bounds) = borrowed_handle_generics.split_for_impl();
-
-    let user_generic_args: Vec<TokenStream> = item
-        .generics
-        .params
-        .iter()
-        .map(|param| match param {
-            GenericParam::Lifetime(lt) => {
-                let ident = &lt.lifetime;
-                quote!(#ident)
-            }
-            GenericParam::Type(ty) => {
-                let ident = &ty.ident;
-                quote!(#ident)
-            }
-            GenericParam::Const(c) => {
-                let ident = &c.ident;
-                quote!(#ident)
-            }
-        })
-        .collect();
-    let as_enum_args = if user_generic_args.is_empty() {
-        quote!(<'_>)
-    } else {
-        quote!(<'_, #(#user_generic_args),*>)
-    };
+    let handle_refs = with_borrow(&handle_generics);
+    let (ref_handle_imp, _, ref_handle_bounds) = handle_refs.split_for_impl();
+    let owned_refs = with_borrow(owned_generics);
+    let (ref_owned_imp, _, ref_owned_bounds) = owned_refs.split_for_impl();
+    let result_ty = super::traits::fresh_ident(owned_generics, "__DatarcResult");
 
     // Discriminant enum + unit static storage.
     let tag_variant_decls = variants.iter().map(|v| {
@@ -389,14 +351,10 @@ pub(super) fn expand(args: TokenStream, item: ItemEnum) -> syn::Result<TokenStre
         quote!(#idx => ::std::result::Result::Ok(Self::#ident))
     });
 
-    let unit_variants: Vec<&VariantSpec<'_>> = variants
-        .iter()
-        .filter(|v| v.record_ty.is_none())
-        .collect();
-    let record_variants: Vec<&VariantSpec<'_>> = variants
-        .iter()
-        .filter(|v| v.record_ty.is_some())
-        .collect();
+    let unit_variants: Vec<&VariantSpec<'_>> =
+        variants.iter().filter(|v| v.record_ty.is_none()).collect();
+    let record_variants: Vec<&VariantSpec<'_>> =
+        variants.iter().filter(|v| v.record_ty.is_some()).collect();
 
     let unit_ptr_impl = if unit_variants.is_empty() {
         TokenStream::new()
@@ -432,7 +390,7 @@ pub(super) fn expand(args: TokenStream, item: ItemEnum) -> syn::Result<TokenStre
         }
     };
 
-    // Owned and borrowed enum declarations.
+    // Ordinary enum and its methods.
     let owned_variant_decls = variants.iter().map(|v| {
         let ident = v.ident;
         let attrs = &v.attrs;
@@ -441,30 +399,12 @@ pub(super) fn expand(args: TokenStream, item: ItemEnum) -> syn::Result<TokenStre
             None => quote!(#(#attrs)* #ident),
         }
     });
-    let borrowed_variant_decls = variants.iter().map(|v| {
-        let ident = v.ident;
-        let attrs = &v.attrs;
-        match v.record_ty {
-            Some(ty) => quote!(#(#attrs)* #ident(&#ref_lifetime #ty)),
-            None => quote!(#(#attrs)* #ident),
-        }
-    });
-
-    // Owned/borrowed enum helper arms.
     let owned_tag_arms = variants.iter().map(|v| {
         let ident = v.ident;
         if v.record_ty.is_some() {
             quote!(Self::#ident(_) => #tag_name::#ident)
         } else {
             quote!(Self::#ident => #tag_name::#ident)
-        }
-    });
-    let owned_as_enum_arms = variants.iter().map(|v| {
-        let ident = v.ident;
-        if v.record_ty.is_some() {
-            quote!(Self::#ident(__value) => #borrowed_name::#ident(__value))
-        } else {
-            quote!(Self::#ident => #borrowed_name::#ident)
         }
     });
     let owned_clone_arms = variants.iter().map(|v| {
@@ -475,15 +415,6 @@ pub(super) fn expand(args: TokenStream, item: ItemEnum) -> syn::Result<TokenStre
             quote!(Self::#ident => Self::#ident)
         }
     });
-    let borrowed_tag_arms = variants.iter().map(|v| {
-        let ident = v.ident;
-        if v.record_ty.is_some() {
-            quote!(Self::#ident(_) => #tag_name::#ident)
-        } else {
-            quote!(Self::#ident => #tag_name::#ident)
-        }
-    });
-
     // Handle assertions, methods, and drop dispatch.
     let tag_asserts = record_variants.iter().map(|v| {
         let ident = v.ident;
@@ -502,44 +433,17 @@ pub(super) fn expand(args: TokenStream, item: ItemEnum) -> syn::Result<TokenStre
         }
     });
 
-    let as_enum_arms = variants.iter().map(|v| {
-        let ident = v.ident;
-        match v.record_ty {
-            Some(ty) => quote! {
-                #tag_name::#ident => #borrowed_name::#ident(
-                    // SAFETY: self is #[repr(transparent)] over NonNull<()>, the
-                    // verified tag proves the pointer belongs to #ty, and
-                    // TaggedRecord guarantees #ty has the exact same transparent
-                    // NonNull representation.
-                    unsafe { &*(self as *const Self).cast::<#ty>() }
-                )
-            },
-            None => quote!(#tag_name::#ident => #borrowed_name::#ident),
-        }
-    });
-
     let into_enum_arms = variants.iter().map(|v| {
         let ident = v.ident;
         match v.record_ty {
             Some(ty) => quote! {
                 #tag_name::#ident => #owned_name::#ident(
-                    // SAFETY: the handle is disarmed and transfers its ownership unit.
+                    // SAFETY: the tag selects the record type, and the caller
+                    // controls ownership of the restored record.
                     unsafe { <#ty as #runtime::TaggedRecord>::from_raw(__ptr) }
                 )
             },
             None => quote!(#tag_name::#ident => #owned_name::#ident),
-        }
-    });
-
-    let to_enum_arms = variants.iter().map(|v| {
-        let ident = v.ident;
-        match v.record_ty {
-            Some(ty) => quote! {
-                #borrowed_name::#ident(__value) => #owned_name::#ident(
-                    <#ty as ::std::clone::Clone>::clone(__value)
-                )
-            },
-            None => quote!(#borrowed_name::#ident => #owned_name::#ident),
         }
     });
 
@@ -559,7 +463,7 @@ pub(super) fn expand(args: TokenStream, item: ItemEnum) -> syn::Result<TokenStre
         }
     });
 
-    // From<Owned> and From<&Owned> and From<Borrowed> for Handle.
+    // Transfer an ordinary enum into a handle.
     let from_owned_arms = variants.iter().map(|v| {
         let ident = v.ident;
         match v.record_ty {
@@ -571,31 +475,6 @@ pub(super) fn expand(args: TokenStream, item: ItemEnum) -> syn::Result<TokenStre
             },
         }
     });
-    let from_borrowed_arms = variants.iter().map(|v| {
-        let ident = v.ident;
-        match v.record_ty {
-            Some(ty) => quote! {
-                #borrowed_name::#ident(__value) => <#ty as #runtime::TaggedRecord>::into_raw(
-                    <#ty as ::std::clone::Clone>::clone(__value)
-                )
-            },
-            None => quote! {
-                #borrowed_name::#ident => #tag_name::#ident.__datarc_unit_ptr()
-            },
-        }
-    });
-    let from_borrowed_to_owned_arms = variants.iter().map(|v| {
-        let ident = v.ident;
-        match v.record_ty {
-            Some(ty) => quote! {
-                #borrowed_name::#ident(__value) => #owned_name::#ident(
-                    <#ty as ::std::clone::Clone>::clone(__value)
-                )
-            },
-            None => quote!(#borrowed_name::#ident => #owned_name::#ident),
-        }
-    });
-
     // Per-variant From / TryFrom impls.
     let variant_conversions = record_variants.iter().map(|v| {
         let ident = v.ident;
@@ -605,16 +484,7 @@ pub(super) fn expand(args: TokenStream, item: ItemEnum) -> syn::Result<TokenStre
             impl #handle_imp ::std::convert::From<#ty> for #name #handle_args #handle_bounds {
                 #[inline]
                 fn from(__value: #ty) -> Self {
-                    let () = Self::__DATARC_ASSERT_TAGS;
-                    Self {
-                        // SAFETY: PhantomData<#owned_name> enforces Send/Sync bounds.
-                        __ptr: unsafe {
-                            #runtime::__private::TaggedPtr::new(
-                                <#ty as #runtime::TaggedRecord>::into_raw(__value)
-                            )
-                        },
-                        __marker: ::std::marker::PhantomData,
-                    }
+                    Self::from(#owned_name::#ident(__value))
                 }
             }
 
@@ -645,8 +515,8 @@ pub(super) fn expand(args: TokenStream, item: ItemEnum) -> syn::Result<TokenStre
             }
 
             #[allow(deprecated)]
-            impl #borrowed_handle_imp ::std::convert::TryFrom<&#ref_lifetime #name #handle_args>
-                for &#ref_lifetime #ty #borrowed_handle_bounds
+            impl #ref_handle_imp ::std::convert::TryFrom<&#ref_lifetime #name #handle_args>
+                for &#ref_lifetime #ty #ref_handle_bounds
             {
                 type Error = #tag_name;
 
@@ -686,8 +556,8 @@ pub(super) fn expand(args: TokenStream, item: ItemEnum) -> syn::Result<TokenStre
             }
 
             #[allow(deprecated)]
-            impl #borrowed_imp ::std::convert::TryFrom<&#ref_lifetime #owned_name #owned_args>
-                for &#ref_lifetime #ty #borrowed_bounds
+            impl #ref_owned_imp ::std::convert::TryFrom<&#ref_lifetime #owned_name #owned_args>
+                for &#ref_lifetime #ty #ref_owned_bounds
             {
                 type Error = #tag_name;
 
@@ -699,54 +569,21 @@ pub(super) fn expand(args: TokenStream, item: ItemEnum) -> syn::Result<TokenStre
                     }
                 }
             }
-
-            #[allow(deprecated)]
-            impl #borrowed_imp ::std::convert::From<&#ref_lifetime #ty>
-                for #borrowed_name #borrowed_args #borrowed_bounds
-            {
-                #[inline]
-                fn from(__value: &#ref_lifetime #ty) -> Self {
-                    Self::#ident(__value)
-                }
-            }
-
-            #[allow(deprecated)]
-            impl #borrowed_imp ::std::convert::TryFrom<#borrowed_name #borrowed_args>
-                for &#ref_lifetime #ty #borrowed_bounds
-            {
-                type Error = #tag_name;
-
-                #[inline]
-                fn try_from(__value: #borrowed_name #borrowed_args) -> ::std::result::Result<Self, Self::Error> {
-                    match __value {
-                        #borrowed_name::#ident(__inner) => ::std::result::Result::Ok(__inner),
-                        __other => ::std::result::Result::Err(__other.tag()),
-                    }
-                }
-            }
         }
     });
 
-    // Derived standard traits for handle, owned enum, and borrowed enum.
-    let trait_impls = generate_traits(
+    let (owned_derives, trait_impls) = generate_traits(
         &item,
-        name,
         &owned_name,
-        &borrowed_name,
-        &tag_name,
         &handle_generics,
-        &owned_generics,
-        &borrowed_generics,
         &variants,
         &derives,
         ptr_eq_shortcut,
     );
 
     let owned_where = owned_generics.where_clause.as_ref();
-    let borrowed_where = borrowed_generics.where_clause.as_ref();
     let handle_where = handle_generics.where_clause.as_ref();
     let owned_params = &owned_generics.params;
-    let borrowed_params = &borrowed_generics.params;
     let handle_params = &handle_generics.params;
 
     Ok(quote! {
@@ -795,6 +632,7 @@ pub(super) fn expand(args: TokenStream, item: ItemEnum) -> syn::Result<TokenStre
         #unit_ptr_impl
 
         /// Ordinary owning enum corresponding to [`#name`].
+        #owned_derives
         #vis enum #owned_name<#owned_params> #owned_where {
             #(#owned_variant_decls,)*
         }
@@ -808,14 +646,6 @@ pub(super) fn expand(args: TokenStream, item: ItemEnum) -> syn::Result<TokenStre
                     #(#owned_tag_arms,)*
                 }
             }
-
-            /// Borrow this owning enum as a borrowed view enum.
-            #[inline]
-            #vis fn as_enum(&self) -> #borrowed_name #as_enum_args {
-                match self {
-                    #(#owned_as_enum_arms,)*
-                }
-            }
         }
 
         #[allow(deprecated)]
@@ -825,31 +655,6 @@ pub(super) fn expand(args: TokenStream, item: ItemEnum) -> syn::Result<TokenStre
                 match self {
                     #(#owned_clone_arms,)*
                 }
-            }
-        }
-
-        /// Borrowed view enum whose variants contain references to concrete record owners.
-        #vis enum #borrowed_name<#borrowed_params> #borrowed_where {
-            #(#borrowed_variant_decls,)*
-        }
-
-        #[allow(deprecated)]
-        impl #borrowed_imp #borrowed_name #borrowed_args #borrowed_bounds {
-            /// Return the discriminant of this borrowed value.
-            #[inline]
-            #vis fn tag(&self) -> #tag_name {
-                match self {
-                    #(#borrowed_tag_arms,)*
-                }
-            }
-        }
-
-        impl #borrowed_imp ::std::marker::Copy for #borrowed_name #borrowed_args #borrowed_bounds {}
-
-        impl #borrowed_imp ::std::clone::Clone for #borrowed_name #borrowed_args #borrowed_bounds {
-            #[inline]
-            fn clone(&self) -> Self {
-                *self
             }
         }
 
@@ -882,32 +687,40 @@ pub(super) fn expand(args: TokenStream, item: ItemEnum) -> syn::Result<TokenStre
                 unsafe { #runtime::__private::read_tag::<#tag_name>(self.__ptr.get()) }
             }
 
-            /// Borrow this handle as an enum of references to the concrete record owners.
-            /// References borrowed from the returned enum may escape with the lifetime of `self`.
+            /// Inspect the ordinary enum without allocating or changing reference counts.
+            /// Use borrowed TryFrom to keep a record reference beyond the callback.
             #[inline]
-            #vis fn as_enum(&self) -> #borrowed_name #as_enum_args {
-                match self.tag() {
-                    #(#as_enum_arms,)*
-                }
+            #vis fn with_enum<#result_ty>(
+                &self,
+                __f: impl ::std::ops::FnOnce(&#owned_name #handle_args) -> #result_ty,
+            ) -> #result_ty {
+                // SAFETY: self retains its strong reference. The callback only sees
+                // a shared borrow, and the temporary never drops, even on unwind.
+                let __value = ::std::mem::ManuallyDrop::new(unsafe { self.__datarc_enum() });
+                __f(&__value)
             }
 
-            /// Consume the handle and transfer ownership into the ordinary owning enum
-            /// without allocating or updating reference counts.
+            /// Transfer ownership to the ordinary enum without changing reference counts.
             #[inline]
             #vis fn into_enum(self) -> #owned_name #handle_args {
-                let __tag = self.tag();
                 let __this = ::std::mem::ManuallyDrop::new(self);
-                let __ptr = __this.__ptr.get();
-                match __tag {
-                    #(#into_enum_arms,)*
-                }
+                // SAFETY: the disarmed handle transfers its strong reference.
+                unsafe { __this.__datarc_enum() }
             }
 
             /// Clone the underlying record into an ordinary owning enum.
             #[inline]
             #vis fn to_enum(&self) -> #owned_name #handle_args {
-                match self.as_enum() {
-                    #(#to_enum_arms,)*
+                ::std::clone::Clone::clone(self).into_enum()
+            }
+
+            // SAFETY: transfer the handle's ownership unit or suppress destruction
+            // and limit access to shared borrows for the lifetime of the handle.
+            #[inline]
+            unsafe fn __datarc_enum(&self) -> #owned_name #handle_args {
+                let __ptr = self.__ptr.get();
+                match self.tag() {
+                    #(#into_enum_arms,)*
                 }
             }
 
@@ -967,7 +780,7 @@ pub(super) fn expand(args: TokenStream, item: ItemEnum) -> syn::Result<TokenStre
         impl #handle_imp ::std::convert::From<&#owned_name #handle_args> for #name #handle_args #handle_bounds {
             #[inline]
             fn from(__enum: &#owned_name #handle_args) -> Self {
-                Self::from(__enum.as_enum())
+                Self::from(::std::clone::Clone::clone(__enum))
             }
         }
 
@@ -987,484 +800,176 @@ pub(super) fn expand(args: TokenStream, item: ItemEnum) -> syn::Result<TokenStre
             }
         }
 
-        #[allow(deprecated)]
-        impl #borrowed_handle_imp ::std::convert::From<&#ref_lifetime #name #handle_args>
-            for #borrowed_name #borrowed_args #borrowed_handle_bounds
-        {
-            #[inline]
-            fn from(__handle: &#ref_lifetime #name #handle_args) -> Self {
-                __handle.as_enum()
-            }
-        }
-
-        #[allow(deprecated)]
-        impl #borrowed_imp ::std::convert::From<&#ref_lifetime #owned_name #owned_args>
-            for #borrowed_name #borrowed_args #borrowed_bounds
-        {
-            #[inline]
-            fn from(__enum: &#ref_lifetime #owned_name #owned_args) -> Self {
-                __enum.as_enum()
-            }
-        }
-
-        #[allow(deprecated)]
-        impl #borrowed_handle_imp ::std::convert::From<#borrowed_name #borrowed_args>
-            for #name #handle_args #borrowed_handle_bounds
-        {
-            #[inline]
-            fn from(__view: #borrowed_name #borrowed_args) -> Self {
-                let () = Self::__DATARC_ASSERT_TAGS;
-                let __ptr = match __view {
-                    #(#from_borrowed_arms,)*
-                };
-                Self {
-                    // SAFETY: PhantomData<#owned_name> enforces Send/Sync bounds.
-                    __ptr: unsafe { #runtime::__private::TaggedPtr::new(__ptr) },
-                    __marker: ::std::marker::PhantomData,
-                }
-            }
-        }
-
-        #[allow(deprecated)]
-        impl #borrowed_handle_imp ::std::convert::From<#borrowed_name #borrowed_args>
-            for #owned_name #handle_args #borrowed_handle_bounds
-        {
-            #[inline]
-            fn from(__view: #borrowed_name #borrowed_args) -> Self {
-                match __view {
-                    #(#from_borrowed_to_owned_arms,)*
-                }
-            }
-        }
-
         #(#variant_conversions)*
         #trait_impls
     })
 }
 
-#[allow(clippy::too_many_arguments)]
+/// Forward comparisons to the payload, including a custom PartialEq::ne.
+/// The pointer shortcut only applies to handles and requires reflexive equality.
+fn equality_methods(
+    generics: &syn::Generics,
+    variants: &[VariantSpec<'_>],
+    ptr_eq_shortcut: bool,
+) -> (TokenStream, TokenStream) {
+    let mut handle = TokenStream::new();
+    let mut owned = TokenStream::new();
+    for (method, equal) in [(quote!(eq), true), (quote!(ne), false)] {
+        let unequal = !equal;
+        let shortcut = ptr_eq_shortcut.then(|| {
+            let types = variants.iter().filter_map(|v| v.record_ty);
+            let param = super::traits::fresh_ident(generics, "__DatarcEq");
+            let require_eq = super::traits::fresh_ident(generics, "__datarc_require_eq");
+            quote! {
+                fn #require_eq<#param: ::std::cmp::Eq>() {}
+                #(#require_eq::<#types>();)*
+                if self.ptr_eq(__other) {
+                    return #equal;
+                }
+            }
+        });
+        let arms = variants.iter().map(|v| {
+            let ident = v.ident;
+            if v.record_ty.is_some() {
+                quote!((Self::#ident(__a), Self::#ident(__b)) => ::std::cmp::PartialEq::#method(__a, __b))
+            } else {
+                quote!((Self::#ident, Self::#ident) => #equal)
+            }
+        });
+        let signature = quote! {
+            #[inline]
+            #[allow(clippy::partialeq_ne_impl)]
+            fn #method(&self, __other: &Self) -> bool
+        };
+        handle.extend(quote! {
+            #signature {
+                #shortcut
+                self.with_enum(|__a| __other.with_enum(|__b| ::std::cmp::PartialEq::#method(__a, __b)))
+            }
+        });
+        owned.extend(quote! {
+            #signature {
+                match (self, __other) {
+                    #(#arms,)*
+                    _ => #unequal,
+                }
+            }
+        });
+    }
+    (handle, owned)
+}
+
+/// Delegate handle traits to the ordinary enum, using standard derives where possible.
 fn generate_traits(
     item: &ItemEnum,
-    handle_name: &Ident,
     owned_name: &Ident,
-    borrowed_name: &Ident,
-    tag_name: &Ident,
     handle_generics: &syn::Generics,
-    owned_generics: &syn::Generics,
-    borrowed_generics: &syn::Generics,
     variants: &[VariantSpec<'_>],
     derives: &[String],
     ptr_eq_shortcut: bool,
-) -> TokenStream {
-    let type_params: Vec<&Ident> = item.generics.type_params().map(|p| &p.ident).collect();
-    let record_types: Vec<&Type> = variants.iter().filter_map(|v| v.record_ty).collect();
-    let eq_type = super::traits::fresh_ident(&item.generics, "__DatarcEq");
-    let require_eq = super::traits::fresh_ident(&item.generics, "__datarc_require_eq");
-    let assert_eq_fn = super::traits::fresh_ident(&item.generics, "__datarc_assert_eq");
-    let hasher_param = super::traits::fresh_ident(&item.generics, "__DatarcHasher");
-
-    let eq_assert_body = quote! {
-        fn #require_eq<#eq_type: ::std::cmp::Eq>() {}
-        #(#require_eq::<#record_types>();)*
-    };
-
-    let with_trait_bounds = |base: &syn::Generics, trait_path: &TokenStream, require_eq_bound: bool| {
-        let mut g = base.clone();
-        for tp in &type_params {
-            g.make_where_clause()
-                .predicates
-                .push(syn::parse_quote!(#tp: #trait_path));
-            if require_eq_bound {
-                g.make_where_clause()
-                    .predicates
-                    .push(syn::parse_quote!(#tp: ::std::cmp::Eq));
-            }
-        }
-        g
-    };
-
-    let mut impls = Vec::new();
+) -> (TokenStream, TokenStream) {
+    let name = &item.ident;
+    let hasher = super::traits::fresh_ident(&item.generics, "__DatarcHasher");
+    let mut owned_derives = Vec::new();
+    let mut impls = TokenStream::new();
     for derive in derives {
-        match derive.as_str() {
-            "Clone" => {}
-            "Debug" => {
-                let path = quote!(::std::fmt::Debug);
-                let hg = with_trait_bounds(handle_generics, &path, false);
-                let og = with_trait_bounds(owned_generics, &path, false);
-                let bg = with_trait_bounds(borrowed_generics, &path, false);
-                let (h_imp, h_args, h_bounds) = hg.split_for_impl();
-                let (o_imp, o_args, o_bounds) = og.split_for_impl();
-                let (b_imp, b_args, b_bounds) = bg.split_for_impl();
-                let fmt_arms = variants.iter().map(|v| {
-                    let ident = v.ident;
-                    if v.record_ty.is_some() {
-                        quote! {
-                            Self::#ident(__value) => __f.debug_tuple(stringify!(#ident)).field(__value).finish()
-                        }
-                    } else {
-                        quote!(Self::#ident => __f.write_str(stringify!(#ident)))
+        let (path, body, owned_body) = match derive.as_str() {
+            // Both owners implement Clone without requiring Clone on type parameters.
+            "Clone" => continue,
+            "Debug" => (
+                quote!(::std::fmt::Debug),
+                quote! {
+                    fn fmt(&self, __f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+                        self.with_enum(|__value| ::std::fmt::Debug::fmt(__value, __f))
                     }
-                });
-                let fmt_arms2 = fmt_arms.clone();
-                impls.push(quote! {
-                    #[allow(deprecated)]
-                    impl #h_imp ::std::fmt::Debug for #handle_name #h_args #h_bounds {
-                        fn fmt(&self, __f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
-                            ::std::fmt::Debug::fmt(&self.as_enum(), __f)
-                        }
-                    }
-                    #[allow(deprecated)]
-                    impl #o_imp ::std::fmt::Debug for #owned_name #o_args #o_bounds {
-                        fn fmt(&self, __f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
-                            match self {
-                                #(#fmt_arms,)*
-                            }
-                        }
-                    }
-                    #[allow(deprecated)]
-                    impl #b_imp ::std::fmt::Debug for #borrowed_name #b_args #b_bounds {
-                        fn fmt(&self, __f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
-                            match self {
-                                #(#fmt_arms2,)*
-                            }
-                        }
-                    }
-                });
-            }
+                },
+                None,
+            ),
             "PartialEq" => {
-                let path = quote!(::std::cmp::PartialEq);
-                let hg = with_trait_bounds(handle_generics, &path, ptr_eq_shortcut);
-                let og = with_trait_bounds(owned_generics, &path, false);
-                let bg = with_trait_bounds(borrowed_generics, &path, false);
-                let (h_imp, h_args, h_bounds) = hg.split_for_impl();
-                let (o_imp, o_args, o_bounds) = og.split_for_impl();
-                let (b_imp, b_args, b_bounds) = bg.split_for_impl();
-
-                let make_handle_cmp = |method: TokenStream, equal_result: bool| {
-                    let unequal_result = !equal_result;
-                    let ptr_check = ptr_eq_shortcut.then(|| {
-                        quote! {
-                            #eq_assert_body
-                            if self.ptr_eq(__other) {
-                                return #equal_result;
-                            }
-                        }
-                    });
-                    let arms = variants.iter().map(|v| {
-                        let ident = v.ident;
-                        match v.record_ty {
-                            Some(ty) => quote! {
-                                #tag_name::#ident => {
-                                    // SAFETY: both handles share tag #ident; transparent layout matches #ty.
-                                    let __a = unsafe { &*(self as *const Self).cast::<#ty>() };
-                                    let __b = unsafe { &*(__other as *const Self).cast::<#ty>() };
-                                    ::std::cmp::PartialEq::#method(__a, __b)
-                                }
-                            },
-                            None => quote!(#tag_name::#ident => #equal_result),
-                        }
-                    });
-                    let ne_lint = (!equal_result).then(|| quote!(#[allow(clippy::partialeq_ne_impl)]));
-                    quote! {
-                        #[inline]
-                        #ne_lint
-                        fn #method(&self, __other: &Self) -> bool {
-                            #ptr_check
-                            let __tag = self.tag();
-                            if __tag != __other.tag() {
-                                return #unequal_result;
-                            }
-                            match __tag {
-                                #(#arms,)*
-                            }
-                        }
-                    }
-                };
-                let handle_eq = make_handle_cmp(quote!(eq), true);
-                let handle_ne = make_handle_cmp(quote!(ne), false);
-
-                let make_enum_cmp = |method: TokenStream, equal_result: bool| {
-                    let unequal_result = !equal_result;
-                    let arms = variants.iter().map(|v| {
-                        let ident = v.ident;
-                        if v.record_ty.is_some() {
-                            quote! {
-                                (Self::#ident(__a), Self::#ident(__b)) => ::std::cmp::PartialEq::#method(__a, __b)
-                            }
-                        } else {
-                            quote!((Self::#ident, Self::#ident) => #equal_result)
-                        }
-                    });
-                    let ne_lint = (!equal_result).then(|| quote!(#[allow(clippy::partialeq_ne_impl)]));
-                    quote! {
-                        #[inline]
-                        #ne_lint
-                        fn #method(&self, __other: &Self) -> bool {
-                            match (self, __other) {
-                                #(#arms,)*
-                                _ => #unequal_result,
-                            }
-                        }
-                    }
-                };
-                let owned_eq = make_enum_cmp(quote!(eq), true);
-                let owned_ne = make_enum_cmp(quote!(ne), false);
-                let borrowed_eq = make_enum_cmp(quote!(eq), true);
-                let borrowed_ne = make_enum_cmp(quote!(ne), false);
-
-                impls.push(quote! {
-                    #[allow(deprecated)]
-                    impl #h_imp ::std::cmp::PartialEq for #handle_name #h_args #h_bounds {
-                        #handle_eq
-                        #handle_ne
-                    }
-                    #[allow(deprecated)]
-                    impl #o_imp ::std::cmp::PartialEq for #owned_name #o_args #o_bounds {
-                        #owned_eq
-                        #owned_ne
-                    }
-                    #[allow(deprecated)]
-                    impl #b_imp ::std::cmp::PartialEq for #borrowed_name #b_args #b_bounds {
-                        #borrowed_eq
-                        #borrowed_ne
-                    }
-                });
+                let (handle, owned) = equality_methods(&item.generics, variants, ptr_eq_shortcut);
+                (quote!(::std::cmp::PartialEq), handle, Some(owned))
             }
-            "Eq" => {
-                let path = quote!(::std::cmp::Eq);
-                let hg = with_trait_bounds(handle_generics, &path, false);
-                let og = with_trait_bounds(owned_generics, &path, false);
-                let bg = with_trait_bounds(borrowed_generics, &path, false);
-                let (h_imp, h_args, h_bounds) = hg.split_for_impl();
-                let (o_imp, o_args, o_bounds) = og.split_for_impl();
-                let (b_imp, b_args, b_bounds) = bg.split_for_impl();
-                impls.push(quote! {
-                    #[allow(deprecated)]
-                    impl #h_imp ::std::cmp::Eq for #handle_name #h_args #h_bounds {}
-                    #[allow(deprecated)]
-                    impl #o_imp ::std::cmp::Eq for #owned_name #o_args #o_bounds {}
-                    #[allow(deprecated)]
-                    impl #b_imp ::std::cmp::Eq for #borrowed_name #b_args #b_bounds {}
-                    const _: () = {
-                        #[allow(dead_code, deprecated)]
-                        fn #assert_eq_fn #h_imp () #h_bounds {
-                            #eq_assert_body
-                        }
-                    };
-                });
-            }
-            "PartialOrd" => {
-                let path = quote!(::std::cmp::PartialOrd);
-                let hg = with_trait_bounds(handle_generics, &path, ptr_eq_shortcut);
-                let og = with_trait_bounds(owned_generics, &path, false);
-                let bg = with_trait_bounds(borrowed_generics, &path, false);
-                let (h_imp, h_args, h_bounds) = hg.split_for_impl();
-                let (o_imp, o_args, o_bounds) = og.split_for_impl();
-                let (b_imp, b_args, b_bounds) = bg.split_for_impl();
-
-                let handle_arms = variants.iter().map(|v| {
-                    let ident = v.ident;
-                    match v.record_ty {
-                        Some(ty) => quote! {
-                            #tag_name::#ident => {
-                                // SAFETY: both handles share tag #ident; transparent layout matches #ty.
-                                let __a = unsafe { &*(self as *const Self).cast::<#ty>() };
-                                let __b = unsafe { &*(__other as *const Self).cast::<#ty>() };
-                                ::std::cmp::PartialOrd::partial_cmp(__a, __b)
-                            }
-                        },
-                        None => quote!(#tag_name::#ident => ::std::option::Option::Some(::std::cmp::Ordering::Equal)),
+            "Eq" => (quote!(::std::cmp::Eq), quote!(), None),
+            "PartialOrd" => (
+                quote!(::std::cmp::PartialOrd),
+                quote! {
+                    #[inline]
+                    fn partial_cmp(&self, __other: &Self) -> ::std::option::Option<::std::cmp::Ordering> {
+                        self.with_enum(|__a| __other.with_enum(|__b| ::std::cmp::PartialOrd::partial_cmp(__a, __b)))
                     }
-                });
-                let enum_arms = variants.iter().map(|v| {
-                    let ident = v.ident;
-                    if v.record_ty.is_some() {
-                        quote! {
-                            (Self::#ident(__a), Self::#ident(__b)) => ::std::cmp::PartialOrd::partial_cmp(__a, __b)
-                        }
-                    } else {
-                        quote!((Self::#ident, Self::#ident) => ::std::option::Option::Some(::std::cmp::Ordering::Equal))
+                },
+                None,
+            ),
+            "Ord" => (
+                quote!(::std::cmp::Ord),
+                quote! {
+                    #[inline]
+                    fn cmp(&self, __other: &Self) -> ::std::cmp::Ordering {
+                        self.with_enum(|__a| __other.with_enum(|__b| ::std::cmp::Ord::cmp(__a, __b)))
                     }
-                });
-                let enum_arms2 = enum_arms.clone();
-                let ptr_eq_check = ptr_eq_shortcut.then(|| quote!(#eq_assert_body));
-                impls.push(quote! {
-                    #[allow(deprecated)]
-                    impl #h_imp ::std::cmp::PartialOrd for #handle_name #h_args #h_bounds {
-                        #[inline]
-                        fn partial_cmp(&self, __other: &Self) -> ::std::option::Option<::std::cmp::Ordering> {
-                            #ptr_eq_check
-                            let __tag = self.tag();
-                            match ::std::cmp::Ord::cmp(&__tag, &__other.tag()) {
-                                ::std::cmp::Ordering::Equal => match __tag {
-                                    #(#handle_arms,)*
-                                },
-                                __ord => ::std::option::Option::Some(__ord),
-                            }
-                        }
-                    }
-                    #[allow(deprecated)]
-                    impl #o_imp ::std::cmp::PartialOrd for #owned_name #o_args #o_bounds {
-                        #[inline]
-                        fn partial_cmp(&self, __other: &Self) -> ::std::option::Option<::std::cmp::Ordering> {
-                            match ::std::cmp::Ord::cmp(&self.tag(), &__other.tag()) {
-                                ::std::cmp::Ordering::Equal => match (self, __other) {
-                                    #(#enum_arms,)*
-                                    _ => ::std::unreachable!(),
-                                },
-                                __ord => ::std::option::Option::Some(__ord),
-                            }
-                        }
-                    }
-                    #[allow(deprecated)]
-                    impl #b_imp ::std::cmp::PartialOrd for #borrowed_name #b_args #b_bounds {
-                        #[inline]
-                        fn partial_cmp(&self, __other: &Self) -> ::std::option::Option<::std::cmp::Ordering> {
-                            match ::std::cmp::Ord::cmp(&self.tag(), &__other.tag()) {
-                                ::std::cmp::Ordering::Equal => match (self, __other) {
-                                    #(#enum_arms2,)*
-                                    _ => ::std::unreachable!(),
-                                },
-                                __ord => ::std::option::Option::Some(__ord),
-                            }
-                        }
-                    }
-                });
-            }
-            "Ord" => {
-                let path = quote!(::std::cmp::Ord);
-                let hg = with_trait_bounds(handle_generics, &path, false);
-                let og = with_trait_bounds(owned_generics, &path, false);
-                let bg = with_trait_bounds(borrowed_generics, &path, false);
-                let (h_imp, h_args, h_bounds) = hg.split_for_impl();
-                let (o_imp, o_args, o_bounds) = og.split_for_impl();
-                let (b_imp, b_args, b_bounds) = bg.split_for_impl();
-
-                let handle_arms = variants.iter().map(|v| {
-                    let ident = v.ident;
-                    match v.record_ty {
-                        Some(ty) => quote! {
-                            #tag_name::#ident => {
-                                // SAFETY: both handles share tag #ident; transparent layout matches #ty.
-                                let __a = unsafe { &*(self as *const Self).cast::<#ty>() };
-                                let __b = unsafe { &*(__other as *const Self).cast::<#ty>() };
-                                ::std::cmp::Ord::cmp(__a, __b)
-                            }
-                        },
-                        None => quote!(#tag_name::#ident => ::std::cmp::Ordering::Equal),
-                    }
-                });
-                let enum_arms = variants.iter().map(|v| {
-                    let ident = v.ident;
-                    if v.record_ty.is_some() {
-                        quote! {
-                            (Self::#ident(__a), Self::#ident(__b)) => ::std::cmp::Ord::cmp(__a, __b)
-                        }
-                    } else {
-                        quote!((Self::#ident, Self::#ident) => ::std::cmp::Ordering::Equal)
-                    }
-                });
-                let enum_arms2 = enum_arms.clone();
-                impls.push(quote! {
-                    #[allow(deprecated)]
-                    impl #h_imp ::std::cmp::Ord for #handle_name #h_args #h_bounds {
-                        #[inline]
-                        fn cmp(&self, __other: &Self) -> ::std::cmp::Ordering {
-                            let __tag = self.tag();
-                            match ::std::cmp::Ord::cmp(&__tag, &__other.tag()) {
-                                ::std::cmp::Ordering::Equal => match __tag {
-                                    #(#handle_arms,)*
-                                },
-                                __ord => __ord,
-                            }
-                        }
-                    }
-                    #[allow(deprecated)]
-                    impl #o_imp ::std::cmp::Ord for #owned_name #o_args #o_bounds {
-                        #[inline]
-                        fn cmp(&self, __other: &Self) -> ::std::cmp::Ordering {
-                            match ::std::cmp::Ord::cmp(&self.tag(), &__other.tag()) {
-                                ::std::cmp::Ordering::Equal => match (self, __other) {
-                                    #(#enum_arms,)*
-                                    _ => ::std::unreachable!(),
-                                },
-                                __ord => __ord,
-                            }
-                        }
-                    }
-                    #[allow(deprecated)]
-                    impl #b_imp ::std::cmp::Ord for #borrowed_name #b_args #b_bounds {
-                        #[inline]
-                        fn cmp(&self, __other: &Self) -> ::std::cmp::Ordering {
-                            match ::std::cmp::Ord::cmp(&self.tag(), &__other.tag()) {
-                                ::std::cmp::Ordering::Equal => match (self, __other) {
-                                    #(#enum_arms2,)*
-                                    _ => ::std::unreachable!(),
-                                },
-                                __ord => __ord,
-                            }
-                        }
-                    }
-                });
-            }
+                },
+                None,
+            ),
             "Hash" => {
-                let path = quote!(::std::hash::Hash);
-                let hg = with_trait_bounds(handle_generics, &path, false);
-                let og = with_trait_bounds(owned_generics, &path, false);
-                let bg = with_trait_bounds(borrowed_generics, &path, false);
-                let (h_imp, h_args, h_bounds) = hg.split_for_impl();
-                let (o_imp, o_args, o_bounds) = og.split_for_impl();
-                let (b_imp, b_args, b_bounds) = bg.split_for_impl();
-
-                let hash_arms = variants.iter().map(|v| {
+                // Hash the configured tag representation, including for single-variant enums.
+                let arms = variants.iter().map(|v| {
                     let ident = v.ident;
                     if v.record_ty.is_some() {
-                        quote! {
-                            Self::#ident(__value) => {
-                                ::std::hash::Hash::hash(&#tag_name::#ident, __state);
-                                ::std::hash::Hash::hash(__value, __state);
-                            }
-                        }
+                        quote!(Self::#ident(__value) => ::std::hash::Hash::hash(__value, __state))
                     } else {
-                        quote! {
-                            Self::#ident => ::std::hash::Hash::hash(&#tag_name::#ident, __state)
-                        }
+                        quote!(Self::#ident => ())
                     }
                 });
-                let hash_arms2 = hash_arms.clone();
-                impls.push(quote! {
-                    #[allow(deprecated)]
-                    impl #h_imp ::std::hash::Hash for #handle_name #h_args #h_bounds {
-                        #[inline]
-                        fn hash<#hasher_param: ::std::hash::Hasher>(&self, __state: &mut #hasher_param) {
-                            ::std::hash::Hash::hash(&self.as_enum(), __state);
-                        }
+                let signature = quote! {
+                    #[inline]
+                    fn hash<#hasher: ::std::hash::Hasher>(&self, __state: &mut #hasher)
+                };
+                let handle = quote! {
+                    #signature {
+                        self.with_enum(|__value| ::std::hash::Hash::hash(__value, __state))
                     }
-                    #[allow(deprecated)]
-                    impl #o_imp ::std::hash::Hash for #owned_name #o_args #o_bounds {
-                        #[inline]
-                        fn hash<#hasher_param: ::std::hash::Hasher>(&self, __state: &mut #hasher_param) {
-                            match self {
-                                #(#hash_arms,)*
-                            }
-                        }
+                };
+                let owned = quote! {
+                    #signature {
+                        ::std::hash::Hash::hash(&self.tag(), __state);
+                        match self { #(#arms,)* }
                     }
-                    #[allow(deprecated)]
-                    impl #b_imp ::std::hash::Hash for #borrowed_name #b_args #b_bounds {
-                        #[inline]
-                        fn hash<#hasher_param: ::std::hash::Hasher>(&self, __state: &mut #hasher_param) {
-                            match self {
-                                #(#hash_arms2,)*
-                            }
-                        }
-                    }
-                });
+                };
+                (quote!(::std::hash::Hash), handle, Some(owned))
             }
             _ => unreachable!(),
+        };
+
+        let mut generics = handle_generics.clone();
+        for param in generics.type_params_mut() {
+            param.bounds.push(syn::parse_quote!(#path));
+            // PartialOrd has PartialEq as a supertrait.
+            if ptr_eq_shortcut && matches!(derive.as_str(), "PartialEq" | "PartialOrd") {
+                param.bounds.push(syn::parse_quote!(::std::cmp::Eq));
+            }
+        }
+        let (imp, args, bounds) = generics.split_for_impl();
+        impls.extend(quote! {
+            #[allow(deprecated)]
+            impl #imp #path for #name #args #bounds { #body }
+        });
+
+        if let Some(body) = owned_body {
+            let mut generics = item.generics.clone();
+            for param in generics.type_params_mut() {
+                param.bounds.push(syn::parse_quote!(#path));
+            }
+            let (imp, args, bounds) = generics.split_for_impl();
+            impls.extend(quote! {
+                #[allow(deprecated)]
+                impl #imp #path for #owned_name #args #bounds { #body }
+            });
+        } else {
+            owned_derives.push(path);
         }
     }
 
-    quote!(#(#impls)*)
+    (quote!(#(#[derive(#owned_derives)])*), impls)
 }
 
 #[cfg(test)]
@@ -1475,7 +980,10 @@ mod tests {
     fn rejects_invalid_tagged_enums() {
         for (source, expected) in [
             ("enum E {}", "at least one variant"),
-            ("enum E { A { x: P } }", "unit variants or single-item tuple"),
+            (
+                "enum E { A { x: P } }",
+                "unit variants or single-item tuple",
+            ),
             ("enum E { A(P, P) }", "unit variants or single-item tuple"),
             ("enum E { A(Self) }", "instead of `Self`"),
             ("enum E { #[cfg(any())] A(P) }", "conditional variants"),
@@ -1483,16 +991,25 @@ mod tests {
             ("enum E { A(P), B(P) }", "distinct record type"),
             ("enum E<T> { A(T) }", "bare type parameter"),
             ("#[datarc(owned = E)] enum E { A }", "different names"),
-            ("#[datarc(borrowed = E)] enum E { A }", "different names"),
+            ("#[datarc(borrowed = View)] enum E { A }", "expected `repr"),
             ("#[datarc(tag = E)] enum E { A }", "different names"),
             (
-                "#[datarc(owned = X, borrowed = X)] enum E { A }",
+                "#[datarc(owned = X, tag = X)] enum E { A }",
                 "different names",
             ),
-            ("#[datarc(repr = i8)] enum E { A }", "discriminant repr must be"),
-            ("#[datarc(repr = u128)] enum E { A }", "discriminant repr must be"),
+            (
+                "#[datarc(repr = i8)] enum E { A }",
+                "discriminant repr must be",
+            ),
+            (
+                "#[datarc(repr = u128)] enum E { A }",
+                "discriminant repr must be",
+            ),
             ("#[datarc(repr = u8, repr = u16)] enum E { A }", "only once"),
-            ("#[datarc(eq(ptr_eq))] enum E { A }", "requires deriving PartialEq"),
+            (
+                "#[datarc(eq(ptr_eq))] enum E { A }",
+                "requires deriving PartialEq",
+            ),
             ("#[datarc(eq(hash))] enum E { A }", "expected `ptr_eq`"),
             ("#[datarc(unknown)] enum E { A }", "expected `repr"),
         ] {

@@ -1,6 +1,6 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 
-use datarc::{PackedPointer, Tag, TagRepr, TaggedRecord};
+use datarc::{Tag, TagRepr, TaggedRecord};
 use std::alloc::Layout;
 use std::cell::Cell;
 use std::mem::{align_of, size_of};
@@ -86,19 +86,15 @@ fn tagged_allocation_layouts_avoid_unnecessary_padding_and_alignment() {
     assert_eq!(size_of::<Option<Compact>>(), word);
     assert_eq!(size_of::<CompactTag>(), 1);
 
-    // Unrelated records retain their existing align(16) / PackedPointer layout with no tag field.
+    // Plain records need only the reference count and the natural payload layout.
     let unrelated_empty = capture_layout(|a| unsafe { UnrelatedEmpty::new_static(a) });
-    assert_eq!(unrelated_empty.align(), 16);
-    assert_eq!(unrelated_empty.size(), 16);
+    assert_eq!(unrelated_empty, Layout::new::<AtomicUsize>());
     let unrelated_u64 = capture_layout(|a| unsafe { UnrelatedU64::new_static(a, 1) });
-    assert_eq!(unrelated_u64.align(), 16);
-    assert_eq!(unrelated_u64.size(), 16);
-    let raw = UnrelatedEmpty::new().into_raw();
-    assert_eq!(raw.addr().get() % 16, 0);
-    // SAFETY: restore the ownership unit transferred above.
-    drop(unsafe { UnrelatedEmpty::from_raw(raw) });
+    let (expected, _) = Layout::new::<AtomicUsize>()
+        .extend(Layout::new::<u64>())
+        .unwrap();
+    assert_eq!(unrelated_u64, expected.pad_to_align());
 
-    // Tagged records use natural alignment (no forced align(16)).
     let unit_layout = capture_layout(|a| unsafe { CompactUnit::new_static(a) });
     assert_eq!(unit_layout.align(), word_align);
     assert_eq!(unit_layout.size(), 2 * word);
@@ -127,10 +123,7 @@ fn tagged_allocation_layouts_avoid_unnecessary_padding_and_alignment() {
     assert_eq!(high_layout.align(), 64);
     let high = Compact::from(CompactHighAlign::new(Aligned64(9)));
     assert_eq!(high.tag(), CompactTag::HighAlign);
-    match high.as_enum() {
-        CompactRef::HighAlign(r) => assert_eq!(r.value().0, 9),
-        _ => panic!("wrong variant"),
-    }
+    assert_eq!(<&CompactHighAlign>::try_from(&high).unwrap().value().0, 9);
 }
 
 macro_rules! check_width {
@@ -160,8 +153,8 @@ macro_rules! check_width {
                 let ptr = rec.into_raw();
                 // SAFETY: ptr points to a live allocation of Rec with count=1 and tag=Rec.
                 unsafe {
-                    let count =
-                        (&*ptr.cast::<AtomicUsize>().as_ptr()).load(std::sync::atomic::Ordering::Relaxed);
+                    let count = (&*ptr.cast::<AtomicUsize>().as_ptr())
+                        .load(std::sync::atomic::Ordering::Relaxed);
                     assert_eq!(count, 1);
                     let offset = <<EnumTag as Tag>::Repr as TagRepr>::HEADER_OFFSET;
                     let raw_tag = ptr.cast::<u8>().add(offset).cast::<$repr>().read();
@@ -169,10 +162,10 @@ macro_rules! check_width {
                     let restored = Rec::from_raw(ptr);
                     let handle = Enum::from(restored);
                     assert_eq!(handle.tag(), EnumTag::Rec);
-                    match handle.as_enum() {
-                        EnumRef::Rec(r) => assert_eq!(*r.payload(), 0x1234_5678),
-                        EnumRef::Unit => panic!("wrong variant"),
-                    }
+                    handle.with_enum(|value| match value {
+                        EnumEnum::Rec(r) => assert_eq!(*r.payload(), 0x1234_5678),
+                        EnumEnum::Unit => panic!("wrong variant"),
+                    });
                 }
 
                 let unit = Enum::from(EnumEnum::Unit);

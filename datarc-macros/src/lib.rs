@@ -1,4 +1,4 @@
-//! Macro expansion for inline shared records and packed enums.
+//! Macro expansion for inline shared records and tagged enums.
 #![deny(unsafe_op_in_unsafe_fn)]
 
 use proc_macro::TokenStream;
@@ -7,7 +7,6 @@ use quote::{format_ident, quote};
 use syn::ext::IdentExt;
 use syn::{parse_macro_input, spanned::Spanned, Fields, Index, ItemStruct, Type};
 
-mod packed;
 mod record;
 mod tagged;
 mod traits;
@@ -22,18 +21,7 @@ pub fn record(args: TokenStream, item: TokenStream) -> TokenStream {
         .into()
 }
 
-/// Generate a tagged pointer owner for an enum of thin shared pointers.
-#[proc_macro_attribute]
-pub fn packed(args: TokenStream, item: TokenStream) -> TokenStream {
-    let args = proc_macro2::TokenStream::from(args);
-    let item = parse_macro_input!(item as syn::ItemEnum);
-    packed::expand(args, item)
-        .unwrap_or_else(syn::Error::into_compile_error)
-        .into()
-}
-
-/// Generate an allocation-tagged pointer-sized enum handle, owning enum,
-/// borrowed enum, and discriminant enum.
+/// Generate a pointer-sized handle, owning enum, and discriminant enum.
 #[proc_macro_attribute]
 pub fn tagged(args: TokenStream, item: TokenStream) -> TokenStream {
     let args = proc_macro2::TokenStream::from(args);
@@ -410,11 +398,8 @@ fn generate_owner(
             }
         } else {
             let len_field = &len_fields[slot.index as usize];
-            let preceding_arrays = many
-                .iter()
-                .zip(&len_fields)
-                .take(slot.index as usize)
-                .map(|(preceding, preceding_len)| {
+            let preceding_arrays = many.iter().zip(&len_fields).take(slot.index as usize).map(
+                |(preceding, preceding_len)| {
                     let preceding_ty = &preceding.ty;
                     quote! {
                         let __align = ::std::mem::align_of::<#preceding_ty>();
@@ -424,7 +409,8 @@ fn generate_owner(
                                 .wrapping_mul(::std::mem::size_of::<#preceding_ty>())
                         );
                     }
-                });
+                },
+            );
             let (view_type, view) = if f.string {
                 (
                     quote!(str),
@@ -511,11 +497,8 @@ fn generate_owner(
             }
         } else {
             let len_field = &len_fields[slot.index as usize];
-            let preceding_arrays = many
-                .iter()
-                .zip(&len_fields)
-                .take(slot.index as usize)
-                .map(|(preceding, preceding_len)| {
+            let preceding_arrays = many.iter().zip(&len_fields).take(slot.index as usize).map(
+                |(preceding, preceding_len)| {
                     let ty = &preceding.ty;
                     quote! {
                         let __align = ::std::mem::align_of::<#ty>();
@@ -525,7 +508,8 @@ fn generate_owner(
                                 .wrapping_mul(::std::mem::size_of::<#ty>())
                         );
                     }
-                });
+                },
+            );
             let (view_type, view) = if f.string {
                 (
                     quote!(str),
@@ -584,13 +568,12 @@ fn generate_owner(
         }
     };
     let (
-        storage_repr,
         tag_field,
         tag_init,
         tag_layout_assert,
         tag_layout_trigger,
         tag_const_assert,
-        pointer_trait_impl,
+        tagged_record_impl,
     ) = match tag_config {
         Some(TagConfig {
             enum_path,
@@ -602,7 +585,6 @@ fn generate_owner(
                 }
             });
             (
-                quote!(#[repr(C)]),
                 quote!(__tag: #enum_path,),
                 quote!(__tag: #variant_path,),
                 quote! {
@@ -631,7 +613,8 @@ fn generate_owner(
 
                         unsafe fn from_raw(__ptr: ::std::ptr::NonNull<()>) -> Self {
                             Self {
-                                // SAFETY: caller transfers a live strong unit for this owner.
+                                // SAFETY: the caller provides a live strong unit and
+                                // controls destruction of the restored owner.
                                 __datarc: unsafe { #runtime::__private::Shared::from_raw(__ptr.cast()) },
                             }
                         }
@@ -644,30 +627,7 @@ fn generate_owner(
                 },
             )
         }
-        None => (
-            quote!(#[repr(C, align(16))]),
-            quote!(),
-            quote!(),
-            quote!(),
-            quote!(),
-            quote!(),
-            quote! {
-                // SAFETY: Shared transfers one strong unit; the storage header has
-                // alignment at least 16 and reconstruction preserves its provenance.
-                unsafe impl #impl_generics #runtime::PackedPointer for #name #ty_generics #where_clause {
-                    fn into_raw(self) -> ::std::ptr::NonNull<()> {
-                        self.__datarc.into_raw().cast()
-                    }
-
-                    unsafe fn from_raw(__ptr: ::std::ptr::NonNull<()>) -> Self {
-                        Self {
-                            // SAFETY: caller transfers a live strong unit for this owner.
-                            __datarc: unsafe { #runtime::__private::Shared::from_raw(__ptr.cast()) },
-                        }
-                    }
-                }
-            },
-        ),
+        None => Default::default(),
     };
     Ok(quote! {
         #(#attrs)*
@@ -678,7 +638,7 @@ fn generate_owner(
 
         #[doc(hidden)]
         #[allow(non_camel_case_types)]
-        #storage_repr
+        #[repr(C)]
         struct #storage #generics #where_clause {
             __count: #runtime::__private::RefCount,
             #tag_field
@@ -863,7 +823,7 @@ fn generate_owner(
             #(#mutable_accessors)*
         }
 
-        #pointer_trait_impl
+        #tagged_record_impl
 
         impl #impl_generics ::std::clone::Clone for #name #ty_generics #where_clause {
             fn clone(&self) -> Self { Self { __datarc: self.__datarc.clone() } }

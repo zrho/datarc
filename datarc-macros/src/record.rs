@@ -94,12 +94,7 @@ pub(super) fn expand(args: TokenStream, mut item: ItemStruct) -> syn::Result<Tok
                         "`tag` must name a tag enum variant like `ExprTag::Variant`",
                     ));
                 }
-                for seg in variant_path
-                    .segments
-                    .iter()
-                    .rev()
-                    .take(2)
-                {
+                for seg in variant_path.segments.iter().rev().take(2) {
                     if !seg.arguments.is_empty() {
                         return Err(syn::Error::new(
                             seg.arguments.span(),
@@ -116,7 +111,8 @@ pub(super) fn expand(args: TokenStream, mut item: ItemStruct) -> syn::Result<Tok
                 });
                 return Ok(());
             }
-            Err(meta.error("expected `hash`, `hasher = Type`, `eq(...)`, or `tag = TagEnum::Variant`"))
+            Err(meta
+                .error("expected `hash`, `hasher = Type`, `eq(...)`, or `tag = TagEnum::Variant`"))
         })?;
     }
     if hasher.is_some() && !hash {

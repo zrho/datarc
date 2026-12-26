@@ -39,20 +39,8 @@ enum Value {
     Empty(EmptyRec),
 }
 
-/// Checks that references returned from `as_enum()` can escape the inspection
-/// function with the lifetime of the owning handle.
 fn borrow_text(value: &Value) -> Option<&str> {
-    match value.as_enum() {
-        ValueRef::Text(text) => Some(text.text()),
-        _ => None,
-    }
-}
-
-fn borrow_text_record(value: &Value) -> Option<&Text> {
-    match value.as_enum() {
-        ValueRef::Text(text) => Some(text),
-        _ => None,
-    }
+    Some(<&Text>::try_from(value).ok()?.text())
 }
 
 #[test]
@@ -72,11 +60,6 @@ fn ownership_escaping_borrows_and_conversions() {
     let handle: Value = record.into();
     assert_eq!(handle.tag(), ValueTag::Text);
     assert_eq!(borrow_text(&handle), Some("hello"));
-    assert_eq!(
-        borrow_text_record(&handle).unwrap().text().as_ptr(),
-        text_addr
-    );
-
     // Borrowed TryFrom hit & miss
     let text_ref: &Text = (&handle).try_into().ok().unwrap();
     assert_eq!(text_ref.text().as_ptr(), text_addr);
@@ -89,7 +72,7 @@ fn ownership_escaping_borrows_and_conversions() {
     // Round-trip through owned enum and back
     let owned: ValueEnum = handle.into_enum();
     assert_eq!(owned.tag(), ValueTag::Text);
-    assert!(matches!(owned.as_enum(), ValueRef::Text(_)));
+    assert!(matches!(&owned, ValueEnum::Text(_)));
     let handle = Value::from(owned);
 
     // Cloning shares the same underlying allocation
@@ -98,9 +81,9 @@ fn ownership_escaping_borrows_and_conversions() {
     let cloned_enum: ValueEnum = handle.to_enum();
     let from_borrowed_enum = Value::from(&cloned_enum);
     assert!(from_borrowed_enum.ptr_eq(&handle));
-    let from_ref = Value::from(handle.as_enum());
+    let from_ref = handle.with_enum(|value| Value::from(value));
     assert!(from_ref.ptr_eq(&handle));
-    let owned_from_ref = ValueEnum::from(handle.as_enum());
+    let owned_from_ref = handle.with_enum(Clone::clone);
     let text_ref2: &Text = (&handle).try_into().ok().unwrap();
     let from_record_ref = Value::from(text_ref2);
     assert!(from_record_ref.ptr_eq(&handle));
@@ -125,7 +108,7 @@ fn ownership_escaping_borrows_and_conversions() {
     // Unit variant & empty record
     let unit = Value::from(ValueEnum::Unit);
     assert_eq!(unit.tag(), ValueTag::Unit);
-    assert!(matches!(unit.as_enum(), ValueRef::Unit));
+    assert!(unit.with_enum(|value| matches!(value, ValueEnum::Unit)));
     assert!(matches!(unit.to_enum(), ValueEnum::Unit));
     assert!(matches!(unit.clone().into_enum(), ValueEnum::Unit));
     assert_eq!(<&Text>::try_from(&unit).err(), Some(ValueTag::Unit));
@@ -158,6 +141,12 @@ fn consuming_conversions_do_not_update_refcount() {
     let handle = Value::from(nums);
     assert_eq!(raw_count(&handle), 1);
 
+    handle.with_enum(|value| {
+        assert_eq!(raw_count(&handle), 1);
+        assert_eq!(<&Numbers>::try_from(value).unwrap().items(), &[1, 2, 3]);
+    });
+    assert_eq!(raw_count(&handle), 1);
+
     let handle = Text::try_from(handle).err().unwrap();
     assert_eq!(raw_count(&handle), 1);
 
@@ -176,23 +165,47 @@ fn consuming_conversions_do_not_update_refcount() {
 }
 
 #[test]
-fn enum_and_ref_conversions_work_in_all_directions() {
+fn inspection_panic_leaves_the_handle_owning_its_record() {
+    let drops = Arc::new(AtomicUsize::new(0));
+    let handle = Value::from(Text::new(Counted(drops.clone()), "hello"));
+    let result = std::panic::catch_unwind(|| {
+        handle.with_enum(|_| panic!("inspection failed"));
+    });
+    assert!(result.is_err());
+    assert_eq!(drops.load(AtomicOrdering::Relaxed), 0);
+    assert_eq!(borrow_text(&handle), Some("hello"));
+    drop(handle);
+    assert_eq!(drops.load(AtomicOrdering::Relaxed), 1);
+}
+
+#[datarc::tagged]
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+enum Flag {
+    Off,
+    On,
+}
+
+#[test]
+fn unit_only_enum_supports_inspection_and_traits() {
+    let off = Flag::from(FlagEnum::Off);
+    let on = Flag::from(FlagEnum::On);
+    assert!(off < on);
+    assert_eq!(on.with_enum(FlagEnum::tag), FlagTag::On);
+    assert_eq!(hash_of(&on), hash_of(&FlagEnum::On));
+    assert_eq!(off.into_enum(), FlagEnum::Off);
+}
+
+#[test]
+fn enum_and_record_conversions_work_in_all_directions() {
     let nums = Numbers::new([10, 20]);
     let owned: ValueEnum = nums.into();
-    let borrowed: ValueRef<'_> = (&owned).into();
-    let r: &Numbers = borrowed.try_into().unwrap();
-    assert_eq!(r.items(), &[10, 20]);
-    assert_eq!(<&Text>::try_from(borrowed).err(), Some(ValueTag::Numbers));
     assert_eq!(<&Text>::try_from(&owned).err(), Some(ValueTag::Numbers));
-    let r2: &Numbers = (&owned).try_into().unwrap();
-    assert_eq!(r2.items(), &[10, 20]);
+    let r: &Numbers = (&owned).try_into().unwrap();
+    assert_eq!(r.items(), &[10, 20]);
     let owned = Text::try_from(owned).err().unwrap();
     let nums = Numbers::try_from(owned).ok().unwrap();
-    let view: ValueRef<'_> = (&nums).into();
-    assert_eq!(view.tag(), ValueTag::Numbers);
-    let handle: Value = view.into();
-    let view2: ValueRef<'_> = (&handle).into();
-    assert_eq!(view2.tag(), ValueTag::Numbers);
+    let handle: Value = (&nums).into();
+    assert!(nums.ptr_eq(<&Numbers>::try_from(&handle).unwrap()));
     let owned2: ValueEnum = (&handle).into();
     let owned3: ValueEnum = handle.into();
     assert_eq!(owned2.tag(), ValueTag::Numbers);
@@ -313,7 +326,7 @@ struct Beta {
     label: str,
 }
 
-#[datarc::tagged(owned = ItemOwned, borrowed = ItemView, tag = ItemKind)]
+#[datarc::tagged(owned = ItemOwned, tag = ItemKind)]
 #[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[datarc(eq(ptr_eq))]
 enum Item {
@@ -367,17 +380,14 @@ fn traits_custom_names_ptr_eq_and_hash_consistency() {
     assert!(a1 < a2);
     assert!(a2 < beta);
     assert_eq!(a1.cmp(&a1_distinct), Ordering::Equal);
-    assert_eq!(a1.as_enum().cmp(&a2.as_enum()), Ordering::Less);
+    assert_eq!(a1.with_enum(|a| a2.with_enum(|b| a.cmp(b))), Ordering::Less);
     assert_eq!(a1.to_enum().cmp(&beta.to_enum()), Ordering::Less);
 
-    // Debug and Hash agree across Handle, Owned enum, and Borrowed enum
+    // Debug and Hash agree across the handle and ordinary enum
     for item in [&nil, &a1, &beta] {
         let owned = item.to_enum();
-        let view = item.as_enum();
         assert_eq!(format!("{item:?}"), format!("{owned:?}"));
-        assert_eq!(format!("{item:?}"), format!("{view:?}"));
         assert_eq!(hash_of(item), hash_of(&owned));
-        assert_eq!(hash_of(item), hash_of(&view));
     }
     assert_eq!(format!("{nil:?}"), "Nil");
     assert_eq!(format!("{a1:?}"), "Alpha(Alpha { key: Key(1) })");
@@ -441,10 +451,10 @@ fn large_u16_enum_and_tag_repr_roundtrips() {
     assert_eq!(rec.tag(), Wide16Tag::V0);
     assert_eq!(u16::from(rec.tag()), 0);
     assert_eq!(Wide16Tag::try_from(0u16), Ok(Wide16Tag::V0));
-    match rec.as_enum() {
-        Wide16Ref::V0(r) => assert_eq!(*r.v(), 7),
+    rec.with_enum(|value| match value {
+        Wide16Enum::V0(r) => assert_eq!(*r.v(), 7),
         _ => panic!("wrong variant"),
-    }
+    });
 }
 
 // Generics, lifetimes, const generics, and non-Clone payloads.
@@ -469,20 +479,20 @@ fn generics_lifetimes_and_non_clone_payloads() {
     send_sync::<Generic<'static, u32>>();
 
     let text = String::from("borrowed");
-    let handle: Generic<'_, NonClone> = GenericLeaf::new(text.as_str(), NonClone(42), [1, 2]).into();
-    // Owned enum is Clone and borrowed enum is Copy+Clone even when T is not Clone/Copy.
+    let handle: Generic<'_, NonClone> =
+        GenericLeaf::new(text.as_str(), NonClone(42), [1, 2]).into();
+    // Both owners are Clone even when T is not.
     let owned: GenericEnum<'_, NonClone> = handle.to_enum();
     let owned_clone = owned.clone();
-    let view: GenericRef<'_, '_, NonClone> = handle.as_enum();
-    let view_copy = view;
-    assert_eq!(view.tag(), view_copy.tag());
-    if let GenericRef::Leaf(leaf) = view_copy {
+    handle.with_enum(|value| {
+        let GenericEnum::Leaf(leaf) = value else {
+            panic!("expected Leaf")
+        };
         assert_eq!(*leaf.text(), "borrowed");
         assert_eq!(leaf.value().0, 42);
         assert_eq!(leaf.bytes(), &[1, 2]);
-    } else {
-        panic!("expected Leaf");
-    }
+        assert!(leaf.ptr_eq(<&GenericLeaf<'_, NonClone, 2>>::try_from(&handle).unwrap()));
+    });
     drop((owned, owned_clone));
 }
 
@@ -510,14 +520,12 @@ fn mutable_tagged_record_preserves_tag_after_cow() {
     let updated = MutVal::from(owned);
     assert!(!updated.ptr_eq(&shared));
     assert_eq!(updated.tag(), MutValTag::Buf);
-    match (shared.as_enum(), updated.as_enum()) {
-        (MutValRef::Buf(a), MutValRef::Buf(b)) => {
-            assert_eq!(a.label(), "abc");
-            assert_eq!(a.bytes(), &[1, 2, 3]);
-            assert_eq!(b.label(), "ABC");
-            assert_eq!(b.bytes(), &[9, 2, 3]);
-        }
-    }
+    let a = <&MutBuf>::try_from(&shared).unwrap();
+    let b = <&MutBuf>::try_from(&updated).unwrap();
+    assert_eq!(a.label(), "abc");
+    assert_eq!(a.bytes(), &[1, 2, 3]);
+    assert_eq!(b.label(), "ABC");
+    assert_eq!(b.bytes(), &[9, 2, 3]);
 }
 
 // Manual trait impls work when derives are omitted.
@@ -534,10 +542,10 @@ enum CustomFmt {
 
 impl std::fmt::Debug for CustomFmt {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self.as_enum() {
-            CustomFmtRef::Zero => f.write_str("0"),
-            CustomFmtRef::Num(v) => write!(f, "#{}", v.n()),
-        }
+        self.with_enum(|value| match value {
+            CustomFmtEnum::Zero => f.write_str("0"),
+            CustomFmtEnum::Num(v) => write!(f, "#{}", v.n()),
+        })
     }
 }
 

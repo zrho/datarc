@@ -89,58 +89,6 @@
 //! assert_eq!(*owner.text(), "payload");
 //! ```
 //!
-//! Packed owners retain non-Send payload restrictions.
-//! ```compile_fail
-//! #[datarc::record]
-//! struct Record { value: std::rc::Rc<u8> }
-//! #[datarc::packed]
-//! enum Value { Record(Record) }
-//! fn send<T: Send>() {}
-//! send::<ValuePacked>();
-//! ```
-//!
-//! Packed owners retain non-Sync payload restrictions.
-//! ```compile_fail
-//! #[datarc::record]
-//! struct Record { value: std::cell::Cell<u8> }
-//! #[datarc::packed]
-//! enum Value { Record(Record) }
-//! fn sync<T: Sync>() {}
-//! sync::<ValuePacked>();
-//! ```
-//!
-//! Borrowed inspection cannot return references into its temporary enum.
-//! ```compile_fail
-//! #[datarc::record]
-//! struct Record { value: u32 }
-//! #[datarc::packed]
-//! enum Value { Record(Record) }
-//! let packed = ValuePacked::from(Value::Record(Record::new(1)));
-//! let borrowed = packed.with_enum(|value| match value {
-//!     Value::Record(owner) => owner.value(),
-//! });
-//! println!("{borrowed}");
-//! ```
-//!
-//! Packed owners preserve the lifetime of borrowed payloads.
-//! ```compile_fail
-//! #[datarc::record]
-//! struct Record<'data> { value: &'data str }
-//! #[datarc::packed]
-//! enum Value<'data> { Record(Record<'data>) }
-//! let packed = {
-//!     let text = String::from("borrowed");
-//!     ValuePacked::from(Value::Record(Record::new(text.as_str())))
-//! };
-//! drop(packed);
-//! ```
-//!
-//! Unaligned pointer types cannot be packed.
-//! ```compile_fail
-//! #[datarc::packed]
-//! enum Value { Byte(Box<u8>) }
-//! ```
-//!
 //! Hash caching requires each field to implement Hash.
 //! ```compile_fail
 //! struct NotHash;
@@ -159,12 +107,6 @@
 //! #[datarc(hash, hasher = NotAHasher)]
 //! struct Record { value: u32 }
 //! let _ = Record::new(42);
-//! ```
-//!
-//! The packed attribute cannot be used on unions.
-//! ```compile_fail
-//! #[datarc::packed]
-//! union Value { byte: u8, word: u32 }
 //! ```
 //!
 //! Owners do not gain Debug without an explicit derive.
@@ -230,17 +172,6 @@
 //! require::<Record>();
 //! ```
 //!
-//! Packed enums also require the original enum to implement the trait.
-//! ```compile_fail
-//! #[datarc::record]
-//! #[derive(Debug)]
-//! struct Record { value: u32 }
-//! #[datarc::packed]
-//! enum Value { Record(Record) }
-//! fn require<T: std::fmt::Debug>() {}
-//! require::<ValuePacked>();
-//! ```
-//!
 //! Untagged records cannot participate in a tagged enum.
 //! ```compile_fail
 //! #[datarc::record]
@@ -289,16 +220,6 @@
 //! enum Value { First(Rec), Second(Alias) }
 //! ```
 //!
-//! Tagged records use natural alignment and do not implement PackedPointer.
-//! ```compile_fail
-//! #[datarc::record(tag = TaggedTag::Item)]
-//! struct Item { value: u32 }
-//! #[datarc::tagged]
-//! enum Tagged { Item(Item) }
-//! #[datarc::packed]
-//! enum Packed { Item(Item) }
-//! ```
-//!
 //! A record cannot declare a tag from an arbitrary enum that does not implement Tag.
 //! ```compile_fail
 //! #[repr(u8)]
@@ -328,7 +249,20 @@
 //! sync::<Value>();
 //! ```
 //!
-//! References returned by `as_enum()` cannot outlive the owning tagged handle.
+//! A reference to the temporary enum cannot escape the callback.
+//! ```compile_fail
+//! #[datarc::record(tag = ValueTag::Text)]
+//! struct Text { value: str }
+//! #[datarc::tagged]
+//! enum Value { Text(Text) }
+//! let handle = Value::from(Text::new("hello"));
+//! let borrowed = handle.with_enum(|value| match value {
+//!     ValueEnum::Text(t) => t.value(),
+//! });
+//! println!("{borrowed}");
+//! ```
+//!
+//! A borrowed record cannot outlive the owning tagged handle.
 //! ```compile_fail,E0597
 //! #[datarc::record(tag = ValueTag::Text)]
 //! struct Text { value: str }
@@ -336,7 +270,7 @@
 //! enum Value { Text(Text) }
 //! let borrowed: &str = {
 //!     let handle = Value::from(Text::new("hello"));
-//!     match handle.as_enum() { ValueRef::Text(t) => t.value() }
+//!     <&Text>::try_from(&handle).unwrap().value()
 //! };
 //! println!("{borrowed}");
 //! ```

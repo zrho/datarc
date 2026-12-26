@@ -240,3 +240,156 @@
 //! fn require<T: std::fmt::Debug>() {}
 //! require::<ValuePacked>();
 //! ```
+//!
+//! Untagged records cannot participate in a tagged enum.
+//! ```compile_fail
+//! #[datarc::record]
+//! struct Plain { value: u32 }
+//! #[datarc::tagged]
+//! enum Value { Plain(Plain) }
+//! ```
+//!
+//! A record tagged for one enum cannot be used in another tagged enum.
+//! ```compile_fail
+//! #[datarc::record(tag = FirstTag::Item)]
+//! struct Item { value: u32 }
+//! #[datarc::tagged]
+//! enum First { Item(Item) }
+//! #[datarc::tagged]
+//! enum Second { Item(Item) }
+//! ```
+//!
+//! A record whose declared tag does not match its enum variant fails at compile time.
+//! ```compile_fail
+//! #[datarc::record(tag = ValueTag::Second)]
+//! struct First { value: u32 }
+//! #[datarc::record(tag = ValueTag::First)]
+//! struct Second { value: u32 }
+//! #[datarc::tagged]
+//! enum Value { First(First), Second(Second) }
+//! ```
+//!
+//! Generic tagged enums also reject mismatched record tags at compile time.
+//! ```compile_fail
+//! #[datarc::record(tag = ValueTag::Second)]
+//! struct First<T> { value: T }
+//! #[datarc::record(tag = ValueTag::First)]
+//! struct Second<T> { value: T }
+//! #[datarc::tagged]
+//! enum Value<T> { First(First<T>), Second(Second<T>) }
+//! let _ = Value::from(First::new(1u32));
+//! ```
+//!
+//! Type aliases cannot bypass the distinct-record-per-variant requirement.
+//! ```compile_fail
+//! #[datarc::record(tag = ValueTag::First)]
+//! struct Rec { value: u32 }
+//! type Alias = Rec;
+//! #[datarc::tagged]
+//! enum Value { First(Rec), Second(Alias) }
+//! ```
+//!
+//! Tagged records use natural alignment and do not implement PackedPointer.
+//! ```compile_fail
+//! #[datarc::record(tag = TaggedTag::Item)]
+//! struct Item { value: u32 }
+//! #[datarc::tagged]
+//! enum Tagged { Item(Item) }
+//! #[datarc::packed]
+//! enum Packed { Item(Item) }
+//! ```
+//!
+//! A record cannot declare a tag from an arbitrary enum that does not implement Tag.
+//! ```compile_fail
+//! #[repr(u8)]
+//! #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+//! enum NotATag { A }
+//! #[datarc::record(tag = NotATag::A)]
+//! struct Item { value: u32 }
+//! ```
+//!
+//! Tagged handles retain non-Send payload restrictions.
+//! ```compile_fail
+//! #[datarc::record(tag = ValueTag::Item)]
+//! struct Item { value: std::rc::Rc<u8> }
+//! #[datarc::tagged]
+//! enum Value { Item(Item) }
+//! fn send<T: Send>() {}
+//! send::<Value>();
+//! ```
+//!
+//! Tagged handles retain non-Sync payload restrictions.
+//! ```compile_fail
+//! #[datarc::record(tag = ValueTag::Item)]
+//! struct Item { value: std::cell::Cell<u8> }
+//! #[datarc::tagged]
+//! enum Value { Item(Item) }
+//! fn sync<T: Sync>() {}
+//! sync::<Value>();
+//! ```
+//!
+//! References returned by `as_enum()` cannot outlive the owning tagged handle.
+//! ```compile_fail,E0597
+//! #[datarc::record(tag = ValueTag::Text)]
+//! struct Text { value: str }
+//! #[datarc::tagged]
+//! enum Value { Text(Text) }
+//! let borrowed: &str = {
+//!     let handle = Value::from(Text::new("hello"));
+//!     match handle.as_enum() { ValueRef::Text(t) => t.value() }
+//! };
+//! println!("{borrowed}");
+//! ```
+//!
+//! Tagged handles preserve the lifetime of borrowed payloads.
+//! ```compile_fail
+//! #[datarc::record(tag = ValueTag::Text)]
+//! struct Text<'data> { value: &'data str }
+//! #[datarc::tagged]
+//! enum Value<'data> { Text(Text<'data>) }
+//! let handle = {
+//!     let text = String::from("borrowed");
+//!     Value::from(Text::new(text.as_str()))
+//! };
+//! drop(handle);
+//! ```
+//!
+//! Pointer-shortcut equality on tagged enums requires Eq on all variants.
+//! ```compile_fail
+//! #[datarc::record(tag = ValueTag::Float)]
+//! #[derive(PartialEq)]
+//! struct Float { value: f64 }
+//! #[datarc::tagged]
+//! #[derive(PartialEq)]
+//! #[datarc(eq(ptr_eq))]
+//! enum Value { Float(Float) }
+//! let v = Value::from(Float::new(f64::NAN));
+//! let _ = v == v.clone();
+//! ```
+//!
+//! Deriving Eq on a tagged enum requires Eq on all variants.
+//! ```compile_fail
+//! #[datarc::record(tag = ValueTag::Float)]
+//! #[derive(PartialEq)]
+//! struct Float { value: f64 }
+//! #[datarc::tagged]
+//! #[derive(PartialEq, Eq)]
+//! enum Value { Float(Float) }
+//! ```
+//!
+//! Tagged handles do not gain Debug without an explicit derive.
+//! ```compile_fail
+//! #[datarc::record(tag = ValueTag::Item)]
+//! #[derive(Debug)]
+//! struct Item { value: u32 }
+//! #[datarc::tagged]
+//! enum Value { Item(Item) }
+//! fn require<T: std::fmt::Debug>() {}
+//! require::<Value>();
+//! ```
+//!
+//! The tagged attribute cannot be used on structs.
+//! ```compile_fail
+//! #[datarc::tagged]
+//! struct Value { value: u32 }
+//! ```

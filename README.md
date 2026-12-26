@@ -2,8 +2,8 @@
 
 `datarc` provides pointer-sized, atomically reference-counted owners for records
 and enums. Records store values, variable-length arrays, and strings in one allocation;
-enums store a variant tag in the pointer. Cloning an owner shares its data
-without copying it.
+enums store a variant tag either in the allocation header or in the pointer. Cloning
+an owner shares its data without copying it.
 
 ## Records
 
@@ -39,9 +39,55 @@ to the owner; field documentation and visibility apply to the getters.
 
 ## Enums
 
-Use `#[datarc::packed]` on an enum whose variants each hold one record owner to
-produce a pointer-sized `ValuePacked`. The original enum remains available for
-matching and conversions:
+Use `#[datarc::tagged]` on an enum of unit variants and participating records to
+store an immutable discriminant in each record's allocation header. The macro
+generates a pointer-sized owning handle (`Expr`), an owning enum (`ExprEnum`),
+a borrowed enum (`ExprRef`), and a discriminant enum (`ExprTag`):
+
+```rust
+#[datarc::record(tag = ExprTag::Number)]
+struct Number {
+    value: i64,
+}
+
+#[datarc::record(tag = ExprTag::Add)]
+struct Add {
+    lhs: Expr,
+    rhs: Expr,
+}
+
+#[datarc::tagged]
+enum Expr {
+    Zero,
+    Number(Number),
+    Add(Add),
+}
+
+let expr: Expr = Add::new(Number::new(20).into(), Number::new(22).into()).into();
+assert_eq!(expr.tag(), ExprTag::Add);
+match expr.as_enum() {
+    ExprRef::Add(add) => assert_eq!(add.lhs().tag(), ExprTag::Number),
+    ExprRef::Number(_) | ExprRef::Zero => unreachable!(),
+}
+
+let owned: ExprEnum = expr.into_enum();
+let restored: Expr = owned.into();
+let Ok(add) = Add::try_from(restored) else {
+    unreachable!();
+};
+assert_eq!(add.rhs().tag(), ExprTag::Number);
+```
+
+Unit variants use permanently allocated static headers and never allocate.
+Consuming conversions (`From`, `TryFrom`, `into_enum`) transfer ownership without
+allocating or updating reference counts, and references returned from `as_enum`
+can escape with the lifetime of the handle. Cloning and non-final drops operate
+directly on the shared allocation header; only final destruction dispatches on
+the tag.
+
+Use `#[datarc::packed]` on an enum of up to 16 plain `#[datarc::record]` owners
+to store a four-bit tag in the pointer instead, producing a pointer-sized
+`ValuePacked` alongside the original enum:
 
 ```rust
 #[datarc::record]
@@ -70,12 +116,23 @@ let restored: Value = packed.into();
 assert!(matches!(restored, Value::Number(_)));
 ```
 
-Up to 16 variants are supported. Packing and unpacking transfer ownership without
-allocating or updating reference counts. `with_enum` inspects the value without
-changing counts. Cloning a packed owner shares the underlying record. Use
-`#[datarc::packed(packed = CustomName)]` to set the packed owner's name.
+Packing and unpacking transfer ownership without allocating or updating
+reference counts. `with_enum` inspects the value without changing counts.
+Use `#[datarc::packed(packed = CustomName)]` to set the packed owner's name.
 
 ## Advanced usage
+
+### Tagged enum options
+
+Configure the discriminant width with `#[datarc::tagged(repr = u16)]` (`u8` by
+default; `u8`, `u16`, `u32`, `u64`, and `usize` are supported) and customize
+generated names with `owned = ...`, `borrowed = ...`, and `tag = ...`. Add
+`#[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]` after `#[datarc::tagged]`
+to generate those traits on the handle, owning enum, and borrowed enum, and
+`#[datarc(eq(ptr_eq))]` for pointer-equality shortcuts (requiring `PartialEq`
+and `Eq` variants). Use `to_enum(&self)` to clone into the owning enum and
+`ptr_eq(&self, other: &Self)` to compare allocations. Participating records use
+natural alignment rather than `align(16)` and do not implement `PackedPointer`.
 
 ### Standard traits
 

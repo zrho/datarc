@@ -5,6 +5,7 @@ use syn::{punctuated::Punctuated, spanned::Spanned, Fields, ItemStruct, Path, To
 pub(super) fn expand(args: TokenStream, mut item: ItemStruct) -> syn::Result<TokenStream> {
     let mut hash = false;
     let mut hasher = None;
+    let mut tag = None;
     let mut equality = super::traits::EqualityOptions::default();
     let mut derives = Vec::new();
     let mut attrs = Vec::new();
@@ -82,7 +83,40 @@ pub(super) fn expand(args: TokenStream, mut item: ItemStruct) -> syn::Result<Tok
                 hasher = Some(meta.value()?.parse::<Type>()?);
                 return Ok(());
             }
-            Err(meta.error("expected `hash`, `hasher = Type`, or `eq(...)`"))
+            if meta.path.is_ident("tag") {
+                if tag.is_some() {
+                    return Err(meta.error("specify `tag` only once"));
+                }
+                let variant_path: Path = meta.value()?.parse()?;
+                if variant_path.segments.len() < 2 {
+                    return Err(syn::Error::new(
+                        variant_path.span(),
+                        "`tag` must name a tag enum variant like `ExprTag::Variant`",
+                    ));
+                }
+                for seg in variant_path
+                    .segments
+                    .iter()
+                    .rev()
+                    .take(2)
+                {
+                    if !seg.arguments.is_empty() {
+                        return Err(syn::Error::new(
+                            seg.arguments.span(),
+                            "tag enum and variant must not have generic arguments",
+                        ));
+                    }
+                }
+                let mut enum_path = variant_path.clone();
+                enum_path.segments.pop();
+                enum_path.segments.pop_punct();
+                tag = Some(super::TagConfig {
+                    enum_path,
+                    variant_path,
+                });
+                return Ok(());
+            }
+            Err(meta.error("expected `hash`, `hasher = Type`, `eq(...)`, or `tag = TagEnum::Variant`"))
         })?;
     }
     if hasher.is_some() && !hash {
@@ -151,7 +185,7 @@ pub(super) fn expand(args: TokenStream, mut item: ItemStruct) -> syn::Result<Tok
         None
     };
     let trait_impls = super::traits::record_traits(&item, &types, &derives, equality, hash);
-    let owner = super::generate_owner(item, hash_config)?;
+    let owner = super::generate_owner(item, hash_config, tag)?;
     Ok(quote!(#owner #trait_impls))
 }
 
@@ -244,6 +278,18 @@ mod tests {
                 "#[datarc(unknown)] struct Record { value: u32 }",
                 "expected `hash`",
             ),
+            (
+                "#[datarc(tag = Foo)] struct Record { value: u32 }",
+                "`tag` must name a tag enum variant",
+            ),
+            (
+                "#[datarc(tag = Foo<T>::Bar)] struct Record { value: u32 }",
+                "must not have generic arguments",
+            ),
+            (
+                "#[datarc(tag = Foo::Bar, tag = Foo::Baz)] struct Record { value: u32 }",
+                "specify `tag` only once",
+            ),
         ] {
             let error = expand(TokenStream::new(), syn::parse_str(source).unwrap())
                 .unwrap_err()
@@ -257,7 +303,9 @@ mod tests {
     fn generics_are_preserved_in_generated_items() {
         for source in [
             "struct Empty {}",
+            "#[datarc(tag = crate::ast::ExprTag::Empty)] struct Empty {}",
             "struct Record<'data, T, const N: usize = 2> where T: Clone { value: T, payload: &'data str, rows: [[u8; N]] }",
+            "#[datarc(tag = ValueTag::Record)] struct Record<'data, T, const N: usize = 2> where T: Clone { value: T, payload: &'data str, rows: [[u8; N]] }",
             "struct Record<'a: 'b, 'b> where 'a: 'b { first: &'a u32, second: &'b [u32] }",
         ] {
             let tokens = expand(TokenStream::new(), syn::parse_str(source).unwrap()).unwrap();

@@ -47,13 +47,93 @@
 //! ```
 //!
 //! Private fields generate private accessors.
-//! ```compile_fail
+//! ```compile_fail,E0624
 //! mod inner {
 //!     #[datarc::record]
 //!     pub struct Record { value: u8 }
 //! }
 //! let record = inner::Record::new(1);
 //! let _ = record.value();
+//! ```
+//!
+//! The declaring module cannot reach the shared allocation through its owner.
+//! ```compile_fail,E0616
+//! #[datarc::record]
+//! struct Record { value: u8 }
+//! fn main() { let _ = Record::new(1).__datarc; }
+//! ```
+//!
+//! Child modules cannot reach the header either.
+//! ```compile_fail,E0616
+//! #[datarc::record]
+//! struct Record { value: u8 }
+//! mod child {
+//!     fn inspect(record: &super::Record) { let _ = record.__datarc.get(); }
+//! }
+//! fn main() {}
+//! ```
+//!
+//! Naming the implementation module does not grant access to its storage.
+//! ```compile_fail,E0603
+//! #[datarc::record]
+//! struct Record { value: u8 }
+//! fn main() { let _ = std::mem::size_of::<__datarc_Record::__DatarcStorage_Record>(); }
+//! ```
+//!
+//! Internal constructors and copy-on-write helpers are private.
+//! ```compile_fail,E0624
+//! #[datarc::record]
+//! struct Record { value: u8 }
+//! fn main() {
+//!     let _ = unsafe { Record::__datarc_construct(datarc::__private::allocate, false, 1) };
+//! }
+//! ```
+//!
+//! ```compile_fail,E0624
+//! #[datarc::record]
+//! struct Record { #[datarc(mut)] value: u8 }
+//! fn main() { Record::new(1).__datarc_make_mut(); }
+//! ```
+//!
+//! A handle's pointer cannot be copied out, even by the declaring module.
+//! ```compile_fail,E0616
+//! #[datarc::tagged]
+//! enum Value { Empty }
+//! fn main() { let _ = Value::from(ValueEnum::Empty).__ptr; }
+//! ```
+//!
+//! Descendants cannot manufacture a handle from an erased pointer.
+//! ```compile_fail,E0451
+//! #[datarc::tagged]
+//! enum Value { Empty }
+//! mod child {
+//!     fn forge(ptr: datarc::__private::TaggedPtr) -> super::Value {
+//!         super::Value { __ptr: ptr, __marker: std::marker::PhantomData }
+//!     }
+//! }
+//! fn main() {}
+//! ```
+//!
+//! Only generated conversions can borrow an ownership unit or obtain unit storage.
+//! ```compile_fail,E0624
+//! #[datarc::tagged]
+//! enum Value { Empty }
+//! fn main() { let _ = unsafe { Value::from(ValueEnum::Empty).__datarc_enum() }; }
+//! ```
+//!
+//! ```compile_fail,E0624
+//! #[datarc::tagged]
+//! enum Value { Empty }
+//! fn main() { let _ = ValueTag::Empty.__datarc_unit_ptr(); }
+//! ```
+//!
+//! Reference count updates are private to the runtime.
+//! ```compile_fail,E0624
+//! datarc::__private::RefCount::default().dec();
+//! ```
+//!
+//! ```compile_fail,E0624
+//! datarc::__private::RefCount::default().inc();
 //! ```
 //!
 //! Iterators with unknown lengths require explicit collection first.
@@ -95,7 +175,9 @@
 //! #[datarc::record]
 //! #[datarc(hash)]
 //! struct Record { value: NotHash }
+//! # fn main() {
 //! let _ = Record::new(NotHash);
+//! # }
 //! ```
 //!
 //! A custom hasher must implement Hasher and Default.
@@ -106,7 +188,9 @@
 //! #[derive(Hash)]
 //! #[datarc(hash, hasher = NotAHasher)]
 //! struct Record { value: u32 }
+//! # fn main() {
 //! let _ = Record::new(42);
+//! # }
 //! ```
 //!
 //! Owners do not gain Debug without an explicit derive.
@@ -178,6 +262,7 @@
 //! struct Plain { value: u32 }
 //! #[datarc::tagged]
 //! enum Value { Plain(Plain) }
+//! # fn main() {}
 //! ```
 //!
 //! A record tagged for one enum cannot be used in another tagged enum.
@@ -188,6 +273,7 @@
 //! enum First { Item(Item) }
 //! #[datarc::tagged]
 //! enum Second { Item(Item) }
+//! # fn main() {}
 //! ```
 //!
 //! A record whose declared tag does not match its enum variant fails at compile time.
@@ -198,6 +284,7 @@
 //! struct Second { value: u32 }
 //! #[datarc::tagged]
 //! enum Value { First(First), Second(Second) }
+//! # fn main() {}
 //! ```
 //!
 //! Generic tagged enums also reject mismatched record tags at compile time.
@@ -208,7 +295,9 @@
 //! struct Second<T> { value: T }
 //! #[datarc::tagged]
 //! enum Value<T> { First(First<T>), Second(Second<T>) }
+//! # fn main() {
 //! let _ = Value::from(First::new(1u32));
+//! # }
 //! ```
 //!
 //! Type aliases cannot bypass the distinct-record-per-variant requirement.
@@ -218,6 +307,7 @@
 //! type Alias = Rec;
 //! #[datarc::tagged]
 //! enum Value { First(Rec), Second(Alias) }
+//! # fn main() {}
 //! ```
 //!
 //! A record cannot declare a tag from an arbitrary enum that does not implement Tag.
@@ -227,6 +317,7 @@
 //! enum NotATag { A }
 //! #[datarc::record(tag = NotATag::A)]
 //! struct Item { value: u32 }
+//! # fn main() {}
 //! ```
 //!
 //! Tagged handles retain non-Send payload restrictions.
@@ -236,7 +327,9 @@
 //! #[datarc::tagged]
 //! enum Value { Item(Item) }
 //! fn send<T: Send>() {}
+//! # fn main() {
 //! send::<Value>();
+//! # }
 //! ```
 //!
 //! Tagged handles retain non-Sync payload restrictions.
@@ -246,7 +339,9 @@
 //! #[datarc::tagged]
 //! enum Value { Item(Item) }
 //! fn sync<T: Sync>() {}
+//! # fn main() {
 //! sync::<Value>();
+//! # }
 //! ```
 //!
 //! A reference to the temporary enum cannot escape the callback.
@@ -255,11 +350,13 @@
 //! struct Text { value: str }
 //! #[datarc::tagged]
 //! enum Value { Text(Text) }
+//! # fn main() {
 //! let handle = Value::from(Text::new("hello"));
 //! let borrowed = handle.with_enum(|value| match value {
 //!     ValueEnum::Text(t) => t.value(),
 //! });
 //! println!("{borrowed}");
+//! # }
 //! ```
 //!
 //! A borrowed record cannot outlive the owning tagged handle.
@@ -268,11 +365,13 @@
 //! struct Text { value: str }
 //! #[datarc::tagged]
 //! enum Value { Text(Text) }
+//! # fn main() {
 //! let borrowed: &str = {
 //!     let handle = Value::from(Text::new("hello"));
 //!     <&Text>::try_from(&handle).unwrap().value()
 //! };
 //! println!("{borrowed}");
+//! # }
 //! ```
 //!
 //! Tagged handles preserve the lifetime of borrowed payloads.
@@ -281,11 +380,13 @@
 //! struct Text<'data> { value: &'data str }
 //! #[datarc::tagged]
 //! enum Value<'data> { Text(Text<'data>) }
+//! # fn main() {
 //! let handle = {
 //!     let text = String::from("borrowed");
 //!     Value::from(Text::new(text.as_str()))
 //! };
 //! drop(handle);
+//! # }
 //! ```
 //!
 //! Pointer-shortcut equality on tagged enums requires Eq on all variants.
@@ -297,8 +398,10 @@
 //! #[derive(PartialEq)]
 //! #[datarc(eq(ptr_eq))]
 //! enum Value { Float(Float) }
+//! # fn main() {
 //! let v = Value::from(Float::new(f64::NAN));
 //! let _ = v == v.clone();
+//! # }
 //! ```
 //!
 //! Deriving Eq on a tagged enum requires Eq on all variants.
@@ -309,6 +412,7 @@
 //! #[datarc::tagged]
 //! #[derive(PartialEq, Eq)]
 //! enum Value { Float(Float) }
+//! # fn main() {}
 //! ```
 //!
 //! Tagged handles do not gain Debug without an explicit derive.
@@ -319,7 +423,9 @@
 //! #[datarc::tagged]
 //! enum Value { Item(Item) }
 //! fn require<T: std::fmt::Debug>() {}
+//! # fn main() {
 //! require::<Value>();
+//! # }
 //! ```
 //!
 //! The tagged attribute cannot be used on structs.

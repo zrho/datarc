@@ -1,9 +1,34 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 
 use datarc::BuildError;
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::Cell;
 use std::mem::{align_of, size_of, size_of_val};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier};
+
+// Observe the allocation made by a constructor without opening up its header.
+thread_local! {
+    static LAST: Cell<Option<(usize, Layout)>> = const { Cell::new(None) };
+}
+
+#[global_allocator]
+static ALLOCATOR: Observing = Observing;
+
+struct Observing;
+
+// SAFETY: all requests are forwarded unchanged. The thread-local cell never allocates.
+unsafe impl GlobalAlloc for Observing {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        let ptr = unsafe { System.alloc(layout) };
+        let _ = LAST.try_with(|last| last.set(Some((ptr.addr(), layout))));
+        ptr
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        unsafe { System.dealloc(ptr, layout) }
+    }
+}
 
 #[repr(align(128))]
 #[derive(Default)]
@@ -31,6 +56,7 @@ fn thin_handle_and_independent_inline_arrays() {
         vec![Aligned(7), Aligned(8)],
         vec!["word".into()],
     );
+    let (base, allocation) = LAST.take().unwrap();
     assert_eq!(size_of::<Mixed>(), size_of::<usize>());
     assert_eq!(size_of::<Option<Mixed>>(), size_of::<usize>());
     assert_eq!(*value.id(), 9);
@@ -44,9 +70,7 @@ fn thin_handle_and_independent_inline_arrays() {
     assert_eq!(value.aligned().as_ptr() as usize % align_of::<Aligned>(), 0);
 
     // All arrays lie in this one allocation, after its fixed-size header.
-    use datarc::__private::Storage;
-    let base = value.__datarc.as_ptr() as usize;
-    let end = base + value.__datarc.get().layout().size();
+    let end = base + allocation.size();
     for (start, size) in [
         (value.bytes().as_ptr() as usize, size_of_val(value.bytes())),
         (
@@ -91,7 +115,12 @@ struct AlignedZst;
 /// sizes, alignment padding, and zero-sized elements.
 #[test]
 fn accessor_offsets_match_checked_layout_across_padding_and_zero_sized_arrays() {
-    use std::alloc::Layout;
+    #[repr(C)]
+    struct Header {
+        count: AtomicUsize,
+        values: (u8, bool),
+        lengths: [usize; 3],
+    }
 
     fn check<T: Default, U: Default, V: Default>() {
         for first in [0, 1, 2, 3, 7, 16] {
@@ -104,10 +133,10 @@ fn accessor_offsets_match_checked_layout_across_padding_and_zero_sized_arrays() 
                         (0..second).map(|_| U::default()),
                         (0..third).map(|_| V::default()),
                     );
+                    let (base, allocation) = LAST.take().unwrap();
                     assert_eq!(*record.tag(), 42);
                     assert!(*record.separator());
-                    let base = record.__datarc.as_ptr().cast::<u8>();
-                    let mut layout = Layout::new::<__DatarcStorage_Arithmetic<T, U, V>>();
+                    let mut layout = Layout::new::<Header>();
                     for (tail, actual, actual_len, expected_len) in [
                         (
                             Layout::array::<T>(first).unwrap(),
@@ -130,11 +159,10 @@ fn accessor_offsets_match_checked_layout_across_padding_and_zero_sized_arrays() 
                     ] {
                         let (next, offset) = layout.extend(tail).unwrap();
                         layout = next;
-                        // SAFETY: checked Layout::extend describes an offset
-                        // within (or one past) this live allocation.
-                        assert_eq!(actual, unsafe { base.add(offset) });
+                        assert_eq!(actual.addr(), base + offset);
                         assert_eq!(actual_len, expected_len);
                     }
+                    assert_eq!(allocation, layout.pad_to_align());
                 }
             }
         }

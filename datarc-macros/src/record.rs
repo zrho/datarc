@@ -1,5 +1,7 @@
+use super::scope::{self, InChild};
 use proc_macro2::TokenStream;
 use quote::quote;
+use syn::visit_mut::VisitMut;
 use syn::{punctuated::Punctuated, spanned::Spanned, Fields, ItemStruct, Path, Token, Type};
 
 pub(super) fn expand(args: TokenStream, mut item: ItemStruct) -> syn::Result<TokenStream> {
@@ -87,7 +89,8 @@ pub(super) fn expand(args: TokenStream, mut item: ItemStruct) -> syn::Result<Tok
                 if tag.is_some() {
                     return Err(meta.error("specify `tag` only once"));
                 }
-                let variant_path: Path = meta.value()?.parse()?;
+                let mut variant_path: Path = meta.value()?.parse()?;
+                InChild.visit_path_mut(&mut variant_path);
                 if variant_path.segments.len() < 2 {
                     return Err(syn::Error::new(
                         variant_path.span(),
@@ -133,7 +136,10 @@ pub(super) fn expand(args: TokenStream, mut item: ItemStruct) -> syn::Result<Tok
             "equality shortcuts require deriving PartialEq",
         ));
     }
+    let vis = item.vis.clone();
+    let name = item.ident.clone();
     item.attrs = attrs;
+    InChild.visit_item_struct_mut(&mut item);
     let Fields::Named(fields) = &item.fields else {
         return Err(syn::Error::new(
             item.fields.span(),
@@ -157,7 +163,7 @@ pub(super) fn expand(args: TokenStream, mut item: ItemStruct) -> syn::Result<Tok
                 ));
             }
             Ok(if string {
-                syn::parse_quote!(str)
+                syn::parse_quote!(::std::primitive::str)
             } else if length.is_some() {
                 syn::parse_quote!([#ty])
             } else {
@@ -166,12 +172,13 @@ pub(super) fn expand(args: TokenStream, mut item: ItemStruct) -> syn::Result<Tok
         })
         .collect::<syn::Result<_>>()?;
     let hash_config = if hash {
-        let hasher = hasher
+        let mut hasher = hasher
             .unwrap_or_else(|| syn::parse_quote!(::std::collections::hash_map::DefaultHasher));
+        InChild.visit_type_mut(&mut hasher);
         let bound = quote!(#(#types: ::std::hash::Hash,)*);
         let compute = quote! {
             let mut __hasher = <#hasher as ::std::default::Default>::default();
-            #(::std::hash::Hash::hash(__owner.#names(), &mut __hasher);)*
+            #(::std::hash::Hash::hash(Self::#names(&__owner), &mut __hasher);)*
             let __hash = ::std::hash::Hasher::finish(&__hasher);
             // SAFETY: this owner is not published and the hash contains no references.
             unsafe { (*__owner.__datarc.as_ptr()).__hash = __hash; }
@@ -182,7 +189,7 @@ pub(super) fn expand(args: TokenStream, mut item: ItemStruct) -> syn::Result<Tok
     };
     let trait_impls = super::traits::record_traits(&item, &types, &derives, equality, hash);
     let owner = super::generate_owner(item, hash_config, tag)?;
-    Ok(quote!(#owner #trait_impls))
+    Ok(scope::wrap(&vis, &[&name], quote!(#owner #trait_impls)))
 }
 
 #[cfg(test)]

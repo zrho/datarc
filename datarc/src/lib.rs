@@ -159,7 +159,7 @@ pub mod __private {
 
         /// Increment a non-static reference count.
         #[inline]
-        pub fn inc(&self) {
+        fn inc(&self) {
             // The sentinel is fixed before publication, so a relaxed load is
             // sufficient and immortal allocations never perform a count update.
             if self.0.load(Ordering::Relaxed) != STATIC_REFCOUNT {
@@ -174,7 +174,7 @@ pub mod __private {
         /// Decrement a non-static reference count. Returns `true` (after an
         /// Acquire fence) iff this call released the last strong owner.
         #[inline]
-        pub fn dec(&self) -> bool {
+        fn dec(&self) -> bool {
             if self.0.load(Ordering::Relaxed) == STATIC_REFCOUNT {
                 return false;
             }

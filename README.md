@@ -1,15 +1,14 @@
 # datarc
 
-`datarc` provides pointer-sized, atomically reference-counted owners for records
-and enums. Records store values, variable-length arrays, and strings in one
-allocation. Tagged enums store the variant in the allocation header. Cloning
-an owner shares its data without copying it.
+`datarc` generates pointer-sized, atomically reference-counted owners for Rust
+records and enums. Use `#[datarc::record]` to store values, variable-length
+arrays, and strings in one allocation. Use `#[datarc::tagged]` to group records
+into an enum. Cloning either kind of owner shares the allocation.
 
 ## Records
 
-Use `#[datarc::record]` on a named struct. Ordinary fields describe stored values,
-`[T]` fields describe inline arrays, and `str` fields describe inline UTF-8 strings.
-The macro creates a shared owner with the same name.
+Apply `#[datarc::record]` to a struct with named fields. Pass the fields to
+`new` in declaration order and read them through methods of the same name.
 
 ```rust
 #[datarc::record]
@@ -21,27 +20,54 @@ struct Record {
 
 let record = Record::new(42, "Hello", [10, 20, 30]);
 let shared = record.clone();
+assert!(record.ptr_eq(&shared));
 assert_eq!(*shared.id(), 42);
 assert_eq!(record.text(), "Hello");
 assert_eq!(record.values(), &[10, 20, 30]);
-assert!(record.ptr_eq(&shared));
 ```
 
-Constructors take owned values, exact-size iterables for arrays, and
-`impl AsRef<str>` for strings. Fixed arrays `[T; N]` and references such as
-`&str` are stored as ordinary values. Use `try_new` for fallible construction.
-Getters borrow the stored values and inherit field visibility. The last owner
-drops the contents and frees the allocation.
+**Generated API.** `Record` becomes the shared owner. Its safe constructors
+and accessors have these signatures.
+
+```rust,ignore
+impl Record {
+    fn new(
+        id: u64,
+        text: impl AsRef<str>,
+        values: impl IntoIterator<Item = i32, IntoIter: ExactSizeIterator>,
+    ) -> Self;
+
+    fn try_new(
+        id: u64,
+        text: impl AsRef<str>,
+        values: impl IntoIterator<Item = i32, IntoIter: ExactSizeIterator>,
+    ) -> Result<Self, datarc::BuildError>;
+
+    fn id(&self) -> &u64;
+    fn text(&self) -> &str;
+    fn values(&self) -> &[i32];
+    fn ptr_eq(&self, other: &Self) -> bool;
+}
+```
+
+For `str`, the constructor copies the UTF-8 bytes into the record. For `[T]`,
+it moves elements from an exact-size iterator. Other fields, including
+`&str` and `[T; N]`, are stored as declared. Getters inherit field visibility.
+
+`try_new` reports invalid lengths, allocation layout overflow, or an iterator
+yielding the wrong number of elements. `new` panics on these errors.
+`Clone` works even when the fields don't implement it. The last owner drops
+the contents and frees the allocation.
 
 ## Enums
 
-Declare related records and enums at module scope. Use `#[datarc::tagged]` on
-an enum of unit variants and records. Give each record its corresponding tag.
-The macro generates a pointer-sized handle (`Expr`), an ordinary enum
-(`ExprEnum`), and a discriminant (`ExprTag`).
+Declare related records and enums at module scope. `#[datarc::tagged]` accepts
+unit variants and variants that hold a single record. Each payload type must
+be distinct. For `Literal(Number)` in `Expr`, give the `Number` record the
+generated tag `ExprTag::Literal`.
 
 ```rust
-#[datarc::record(tag = ExprTag::Number)]
+#[datarc::record(tag = ExprTag::Literal)]
 struct Number {
     value: i64,
 }
@@ -49,63 +75,81 @@ struct Number {
 #[datarc::tagged]
 enum Expr {
     Zero,
-    Number(Number),
+    Literal(Number),
 }
 
 fn main() {
     let expr = Expr::from(Number::new(42));
-    assert_eq!(expr.tag(), ExprTag::Number);
+    assert_eq!(expr.tag(), ExprTag::Literal);
 
     let result = expr.with_enum(|value| match value {
         ExprEnum::Zero => 0,
-        ExprEnum::Number(number) => *number.value(),
+        ExprEnum::Literal(number) => *number.value(),
     });
     assert_eq!(result, 42);
 }
 ```
 
+**Generated API.** Store and clone the handle (`Expr`), match on the owning
+enum (`ExprEnum`), or inspect just the variant (`ExprTag`).
+
+```rust,ignore
+struct Expr { /* private fields */ }
+enum ExprEnum { Zero, Literal(Number) }
+enum ExprTag { Zero, Literal }
+
+impl Expr {
+    fn tag(&self) -> ExprTag;
+    fn with_enum<R>(&self, f: impl FnOnce(&ExprEnum) -> R) -> R;
+    fn to_enum(&self) -> ExprEnum;
+    fn into_enum(self) -> ExprEnum;
+    fn ptr_eq(&self, other: &Self) -> bool;
+}
+
+impl ExprEnum {
+    fn tag(&self) -> ExprTag;
+}
+```
+
 `with_enum` borrows a temporary enum for the callback without allocating or
-changing the reference count. To keep a reference for the lifetime of the
-handle, use `<&Number>::try_from(&expr)`. A mismatch returns the actual tag.
+changing the reference count. Use `to_enum()` to keep an owning copy, or
+`into_enum()` to transfer ownership. Convert back with `Expr::from(owned)`.
+Unit variants such as `Expr::from(ExprEnum::Zero)` use static storage.
+
+To borrow a record for the lifetime of the handle, use
+`<&Number>::try_from(&expr)`. A mismatch returns the actual `ExprTag`.
+The consuming form, `Number::try_from(expr)`, returns the original `Expr`
+on a mismatch.
 
 ## Advanced usage
 
-### Tagged enums
-
-Use `into_enum()` to transfer ownership to the ordinary enum, or `to_enum()`
-to clone it. Convert back with `Expr::from(owned)`. Consuming conversions
-transfer ownership without allocating or changing reference counts.
-`Number::try_from(expr)` returns the original handle on a mismatch.
-Unit variants such as `Expr::from(ExprEnum::Zero)` use static storage.
-
-Configure the tag width with `#[datarc::tagged(repr = u16)]` (default `u8`,
-also supports `u32`, `u64`, and `usize`). Use `owned = ...` and `tag = ...`
-to name the generated enums. Standard derives apply to the handle and
-ordinary enum. Use `ptr_eq` to compare allocations or enable
-`#[datarc(eq(ptr_eq))]` on the handle when deriving `PartialEq` with `Eq`
-payloads.
+Pass options directly to `#[datarc::record(...)]` or `#[datarc::tagged(...)]`,
+or put them in a separate `#[datarc(...)]` below the macro. Field options
+go on the field itself.
 
 ### Standard traits
 
-Record owners always implement `Clone`, without requiring fields to be `Clone`.
-Add `#[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]` after
-`#[datarc::record]` to request field-based implementations of those traits.
-Custom trait implementations target the record owner and can use its getters.
+Place `#[derive(...)]` after the macro. Record comparisons use field values.
+Use `ptr_eq` to check whether two owners share an allocation.
 
-Use `ptr_eq(&self, other: &Self)` to check whether record owners share an
-allocation. Separate allocations can contain equal values. Enable equality
-shortcuts with `#[datarc(eq(ptr_eq))]`, `#[datarc(hash, eq(hash))]`, or
-`#[datarc(hash, eq(ptr_eq, hash))]`. Matching pointers establish equality.
-Different cached hashes refute it. Remaining comparisons use field values.
-Shortcuts require deriving `PartialEq`. The pointer check runs first and requires
-field types to implement `Eq`. Ordering remains field-based.
+```rust
+#[datarc::record]
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+struct Point { x: i32, y: i32 }
+
+let a = Point::new(1, 2);
+let b = Point::new(1, 2);
+assert_eq!(a, b);
+assert!(!a.ptr_eq(&b));
+```
+
+The same derives on a tagged enum apply to both the handle and the owning
+enum. Custom trait implementations can use the generated getters.
 
 ### Mutable fields
 
-Use `#[datarc(mut)]` on a field to generate a `name_mut(&mut self)` accessor.
-It returns `&mut T` for a value, `&mut [T]` for an array, or `&mut str` for an
-inline string. Mutable arrays and strings cannot change length. String mutation
-must preserve UTF-8. Combine options with `#[datarc(mut, len = u8)]` when needed.
+`#[datarc(mut)]` adds a `field_mut(&mut self)` accessor returning `&mut T`,
+`&mut [T]`, or `&mut str`. Arrays and strings keep their original length.
 
 ```rust
 #[datarc::record]
@@ -116,61 +160,113 @@ struct Buffer {
     bytes: [u8],
 }
 
-let mut buffer = Buffer::new(String::from("data"), [1, 2, 3]);
+let mut buffer = Buffer::new("data", [1, 2, 3]);
 let shared = buffer.clone();
 buffer.label_mut().make_ascii_uppercase();
 buffer.bytes_mut()[0] = 9;
 assert_eq!(buffer.label(), "DATA");
 assert_eq!(buffer.bytes(), &[9, 2, 3]);
+assert_eq!(shared.label(), "data");
 assert_eq!(shared.bytes(), &[1, 2, 3]);
 ```
 
-Mutable accessors require every stored value type and array element type to
-implement `Clone`. Inline strings are copied as UTF-8 bytes.
-Unique, non-static records mutate without copying. Shared or static records
-first copy all fields into a new allocation. Other owners keep the original
-data. Owner cloning still shares storage. Mutable fields cannot
-be combined with cached hashing (`#[datarc(hash)]`).
+Unique, non-static records change in place. Mutable access to a shared or
+static record first copies all fields into a new allocation. Every stored
+value and array element type must implement `Clone`. Mutable fields are
+incompatible with cached hashes.
 
 ### Array and string lengths
 
-Use `#[datarc(len = u8)]` on a `[T]` or `str` field to select a smaller stored
-length type. The array element count or string byte length must fit in that type.
-
-### Static storage
-
-The unsafe `Record::new_static(alloc, fields...)` constructor creates an immortal
-record using a caller-supplied allocator, an `FnOnce(Layout) -> *mut u8`. The
-allocator must return unique, writable storage with the requested size and
-alignment that remains valid for the rest of the process.
-
-Static records use the same owner type, but cloning and dropping them skip
-reference-count updates. Their contents and storage are never freed after
-successful construction. This constructor runs at runtime and does not
-extend the lifetime of borrowed payloads.
-
-### Cached hashes
-
-Add `#[datarc(hash)]` to hash the fields once per allocation. Derive `Hash` to
-use this cached value in the record's `Hash` implementation.
+`len` sets the unsigned type used to store an array's element count or a
+string's byte length. The default is `usize`.
 
 ```rust
 #[datarc::record]
-#[derive(Hash)]
-#[datarc(hash)]
-struct Key {
-    bytes: [u8],
+struct Label {
+    #[datarc(len = u8)]
+    text: str,
 }
+
+assert!(Label::try_new("é".repeat(127)).is_ok());  // 254 bytes
+assert!(Label::try_new("é".repeat(128)).is_err()); // 256 bytes
+```
+
+### Cached hashes
+
+`hash` computes a `u64` once per allocation and exposes it through
+`cached_hash()`. Deriving `Hash` feeds that value into the caller's hasher.
+
+```rust
+#[datarc::record(hash, hasher = std::hash::DefaultHasher)]
+#[derive(Hash)]
+struct Key { bytes: [u8] }
 
 let key = Key::new([1, 2, 3]);
 assert_eq!(key.cached_hash(), key.clone().cached_hash());
 ```
 
-The owner implements `Hash` by feeding the cached `u64` into the supplied hasher.
-Construction uses `DefaultHasher` by default. Select another with
-`#[datarc(hash, hasher = MyHasher)]`, where `MyHasher: Hasher + Default`.
-Hash-relevant data must remain unchanged. Interior mutations do not refresh the
-cache. With `eq(hash)`, hashing and equality must agree, and custom hashers must
-produce consistent hashes across allocations. Matching hashes still require a
-value comparison unless pointer equality establishes equality. Hash caching
-alone does not enable equality shortcuts.
+Omit `hasher` to use `DefaultHasher`, or supply any `Hasher + Default`.
+Keep hash-relevant data unchanged. Interior mutations leave the cache stale.
+
+### Equality shortcuts
+
+When deriving `PartialEq`, use `eq(ptr_eq)` to accept matching pointers,
+`eq(hash)` to reject different cached hashes, or combine both checks.
+
+```rust
+#[datarc::record]
+#[derive(PartialEq, Eq)]
+#[datarc(hash, eq(ptr_eq, hash))]
+struct Symbol { name: str }
+
+let symbol = Symbol::new("x");
+assert!(symbol == symbol.clone());
+assert!(symbol == Symbol::new("x"));
+assert!(symbol != Symbol::new("y"));
+```
+
+The pointer check runs first and requires `Eq` fields. The hash check requires
+`hash` and consistent hashes for equal values across allocations. Remaining
+comparisons use field values. Tagged handles support only `eq(ptr_eq)` and
+require `Eq` payloads for that shortcut.
+
+### Customizing tagged enums
+
+Use `owned` and `tag` to name the generated enums. `repr` selects the tag
+width from `u8` (default), `u16`, `u32`, `u64`, or `usize`.
+
+```rust
+#[datarc::tagged(owned = StateValue, tag = StateKind, repr = u16)]
+#[derive(PartialEq, Eq)]
+#[datarc(eq(ptr_eq))]
+enum State { Ready, Busy }
+
+let state = State::from(StateValue::Ready);
+let kind: StateKind = state.tag();
+let code = u16::from(kind);
+assert_eq!(StateKind::try_from(code), Ok(StateKind::Ready));
+assert!(state == state.clone());
+```
+
+### Static storage
+
+The unsafe constructor `new_static` creates a permanent record at runtime.
+Pass an allocator of type `impl FnOnce(std::alloc::Layout) -> *mut u8`
+before the usual constructor arguments.
+
+```rust
+#[datarc::record]
+struct Keyword { text: str }
+
+// SAFETY: The allocation matches the requested layout and is reserved forever.
+let keyword = unsafe {
+    Keyword::new_static(|layout| std::alloc::alloc(layout), "if")
+};
+assert_eq!(keyword.text(), "if");
+```
+
+The allocator must provide unique, writable storage of the requested size
+and alignment. After successful construction, never free, reuse, or externally
+modify that storage. Cloning and dropping skip reference-count updates.
+The contents live for the rest of the process. Borrowed fields retain their
+original lifetimes.

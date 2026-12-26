@@ -90,8 +90,8 @@ pub(super) fn record_traits(
             "Clone" => return None, // Sharing is always available, without payload bounds.
             "Debug" => (quote!(::std::fmt::Debug), quote! {
                 fn fmt(&self, #formatter: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
-                    let mut #debug = #formatter.debug_struct(stringify!(#owner));
-                    #(#debug.field(stringify!(#names), &self.#names());)*
+                    let mut #debug = #formatter.debug_struct(::std::stringify!(#owner));
+                    #(#debug.field(::std::stringify!(#names), &self.#names());)*
                     #debug.finish()
                 }
             }),

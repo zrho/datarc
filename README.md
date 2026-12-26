@@ -35,9 +35,10 @@ drops the contents and frees the allocation.
 
 ## Enums
 
-Use `#[datarc::tagged]` on an enum of unit variants and records. Give each
-record its corresponding tag. The macro generates a pointer-sized handle
-(`Expr`), an ordinary enum (`ExprEnum`), and a discriminant (`ExprTag`).
+Declare related records and enums at module scope. Use `#[datarc::tagged]` on
+an enum of unit variants and records. Give each record its corresponding tag.
+The macro generates a pointer-sized handle (`Expr`), an ordinary enum
+(`ExprEnum`), and a discriminant (`ExprTag`).
 
 ```rust
 #[datarc::record(tag = ExprTag::Number)]
@@ -51,14 +52,16 @@ enum Expr {
     Number(Number),
 }
 
-let expr = Expr::from(Number::new(42));
-assert_eq!(expr.tag(), ExprTag::Number);
+fn main() {
+    let expr = Expr::from(Number::new(42));
+    assert_eq!(expr.tag(), ExprTag::Number);
 
-let result = expr.with_enum(|value| match value {
-    ExprEnum::Zero => 0,
-    ExprEnum::Number(number) => *number.value(),
-});
-assert_eq!(result, 42);
+    let result = expr.with_enum(|value| match value {
+        ExprEnum::Zero => 0,
+        ExprEnum::Number(number) => *number.value(),
+    });
+    assert_eq!(result, 42);
+}
 ```
 
 `with_enum` borrows a temporary enum for the callback without allocating or

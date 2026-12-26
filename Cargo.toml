@@ -10,5 +10,5 @@ license = "MIT OR Apache-2.0"
 [workspace.dependencies]
 proc-macro2 = "1"
 quote = "1"
-syn = { version = "2", features = ["full", "visit"] }
+syn = { version = "2", features = ["full", "visit", "visit-mut"] }
 proc-macro-crate = "3"

@@ -8,6 +8,7 @@ use syn::ext::IdentExt;
 use syn::{parse_macro_input, spanned::Spanned, Fields, Index, ItemStruct, Type};
 
 mod record;
+mod scope;
 mod tagged;
 mod traits;
 
@@ -104,7 +105,7 @@ fn field_options(field: &syn::Field) -> syn::Result<(Type, Option<Type>, bool, b
         })?;
     }
     let ty = if string {
-        syn::parse_quote!(u8)
+        syn::parse_quote!(::std::primitive::u8)
     } else {
         slice_element.unwrap_or(&field.ty).clone()
     };
@@ -171,14 +172,14 @@ fn generate_owner(
 ) -> syn::Result<TokenStream2> {
     let (hash_field, hash_init, hash_where, hash_compute, hash_accessor) = match hash_config {
         Some((bound, compute)) => (
-            quote!(__hash: u64,),
+            quote!(__hash: ::std::primitive::u64,),
             quote!(__hash: 0,),
             quote!(where #bound),
             compute,
             quote! {
                 /// Return the field hash computed during construction.
                 #[inline]
-                pub fn cached_hash(&self) -> u64 { self.__datarc.get().__hash }
+                pub fn cached_hash(&self) -> ::std::primitive::u64 { self.__datarc.get().__hash }
             },
         ),
         None => (quote!(), quote!(), quote!(), quote!(), quote!()),
@@ -302,17 +303,17 @@ fn generate_owner(
     let small_len_decls: Vec<_> = bucketed_lens
         .iter()
         .filter(|(bucket, _, _, _)| *bucket <= 2)
-        .map(|(_, _, ident, ty)| quote!(#ident: #ty,))
+        .map(|(_, _, ident, ty)| quote!(#ident: ::std::primitive::#ty,))
         .collect();
     let medium_len_decls: Vec<_> = bucketed_lens
         .iter()
         .filter(|(bucket, _, _, _)| *bucket == 3 || *bucket == 4)
-        .map(|(_, _, ident, ty)| quote!(#ident: #ty,))
+        .map(|(_, _, ident, ty)| quote!(#ident: ::std::primitive::#ty,))
         .collect();
     let large_len_decls: Vec<_> = bucketed_lens
         .iter()
         .filter(|(bucket, _, _, _)| *bucket == 5)
-        .map(|(_, _, ident, ty)| quote!(#ident: #ty,))
+        .map(|(_, _, ident, ty)| quote!(#ident: ::std::primitive::#ty,))
         .collect();
     let inputs: Vec<_> = (0..fields.len())
         .map(|i| traits::fresh_ident(generics, &format!("__datarc_input_{i}")))
@@ -350,7 +351,7 @@ fn generate_owner(
         .map(|f| {
             let ty = &f.ty;
             if f.string {
-                quote!(impl ::std::convert::AsRef<str>)
+                quote!(impl ::std::convert::AsRef<::std::primitive::str>)
             } else if f.length.is_some() {
                 quote!(impl ::std::iter::IntoIterator<Item = #ty, IntoIter: ::std::iter::ExactSizeIterator>)
             } else {
@@ -373,7 +374,11 @@ fn generate_owner(
     let length_names: Vec<_> = many.iter().map(|f| &f.ident).collect();
     let prepare_tails = many.iter().zip(&many_inputs).map(|(field, input)| {
         if field.string {
-            quote!(let #input = ::std::convert::AsRef::<str>::as_ref(&#input).bytes();)
+            quote! {
+                let #input = ::std::primitive::str::bytes(
+                    ::std::convert::AsRef::<::std::primitive::str>::as_ref(&#input),
+                );
+            }
         } else {
             quote!(let #input = ::std::iter::IntoIterator::into_iter(#input);)
         }
@@ -405,7 +410,7 @@ fn generate_owner(
                         let __align = ::std::mem::align_of::<#preceding_ty>();
                         let __offset = __offset.wrapping_add(__align - 1) & !(__align - 1);
                         let __offset = __offset.wrapping_add(
-                            (__header.#preceding_len as usize)
+                            (__header.#preceding_len as ::std::primitive::usize)
                                 .wrapping_mul(::std::mem::size_of::<#preceding_ty>())
                         );
                     }
@@ -413,7 +418,7 @@ fn generate_owner(
             );
             let (view_type, view) = if f.string {
                 (
-                    quote!(str),
+                    quote!(::std::primitive::str),
                     quote!(::std::str::from_utf8_unchecked(__slice)),
                 )
             } else {
@@ -438,8 +443,8 @@ fn generate_owner(
                     // safe mutable access preserves that invariant.
                     unsafe {
                         let __slice = ::std::slice::from_raw_parts(
-                            self.__datarc.as_ptr().cast::<u8>().add(__offset).cast::<#ty>(),
-                            __header.#len_field as usize,
+                            self.__datarc.as_ptr().cast::<::std::primitive::u8>().add(__offset).cast::<#ty>(),
+                            __header.#len_field as ::std::primitive::usize,
                         );
                         #view
                     }
@@ -466,7 +471,7 @@ fn generate_owner(
             fn #make_mut(&mut self)
             where #(#clone_types: ::std::clone::Clone,)*
             {
-                if !self.__datarc.is_unique() {
+                if !#runtime::__private::Shared::is_unique(&mut self.__datarc) {
                     // Build before replacing the owner so a clone panic leaves it unchanged.
                     let __replacement = Self::new(#(#clone_inputs,)*);
                     *self = __replacement;
@@ -489,7 +494,7 @@ fn generate_owner(
                 #vis fn #ident(&mut self) -> &mut #ty
                 where #(#clone_types: ::std::clone::Clone,)*
                 {
-                    self.#make_mut();
+                    Self::#make_mut(self);
                     // SAFETY: make_mut ensures unique, non-static storage, and
                     // this reference is tied to the exclusive owner borrow.
                     unsafe { &mut (*self.__datarc.as_ptr()).__values.#slot }
@@ -504,7 +509,7 @@ fn generate_owner(
                         let __align = ::std::mem::align_of::<#ty>();
                         let __offset = __offset.wrapping_add(__align - 1) & !(__align - 1);
                         let __offset = __offset.wrapping_add(
-                            (__header.#preceding_len as usize)
+                            (__header.#preceding_len as ::std::primitive::usize)
                                 .wrapping_mul(::std::mem::size_of::<#ty>())
                         );
                     }
@@ -512,7 +517,7 @@ fn generate_owner(
             );
             let (view_type, view) = if f.string {
                 (
-                    quote!(str),
+                    quote!(::std::primitive::str),
                     quote!(::std::str::from_utf8_unchecked_mut(__slice)),
                 )
             } else {
@@ -525,13 +530,13 @@ fn generate_owner(
                 #vis fn #ident(&mut self) -> &mut #view_type
                 where #(#clone_types: ::std::clone::Clone,)*
                 {
-                    self.#make_mut();
+                    Self::#make_mut(self);
                     let __header = self.__datarc.get();
                     let __offset = ::std::mem::size_of::<#storage #ty_generics>();
                     #(#preceding_arrays)*
                     let __align = ::std::mem::align_of::<#ty>();
                     let __offset = __offset.wrapping_add(__align - 1) & !(__align - 1);
-                    let __length = __header.#len_field as usize;
+                    let __length = __header.#len_field as ::std::primitive::usize;
                     // SAFETY: construction validated the offset and immutable
                     // length. make_mut ensures exclusive, non-static storage;
                     // the slice borrow prevents access through this owner.
@@ -539,7 +544,7 @@ fn generate_owner(
                     // as str, so safe mutation cannot invalidate them.
                     unsafe {
                         let __slice = ::std::slice::from_raw_parts_mut(
-                            self.__datarc.as_ptr().cast::<u8>().add(__offset).cast::<#ty>(),
+                            self.__datarc.as_ptr().cast::<::std::primitive::u8>().add(__offset).cast::<#ty>(),
                             __length,
                         );
                         #view
@@ -563,7 +568,9 @@ fn generate_owner(
                     __reported_lengths[#many_indices],
                 ),
             )*) };
-            #(__tails.#many_indices.fill(#many_inputs, stringify!(#length_names))?;)*
+            #(#runtime::__private::TailInit::fill(
+                &mut __tails.#many_indices, #many_inputs, ::std::stringify!(#length_names),
+            )?;)*
             ::std::mem::forget(__tails);
         }
     };
@@ -653,8 +660,8 @@ fn generate_owner(
         impl #impl_generics #storage #ty_generics #where_clause {
             #tag_layout_assert
 
-            fn __datarc_layout(__lengths: [usize; #many_count])
-                -> ::std::result::Result<(::std::alloc::Layout, [usize; #many_count]), #runtime::BuildError>
+            fn __datarc_layout(__lengths: [::std::primitive::usize; #many_count])
+                -> ::std::result::Result<(::std::alloc::Layout, [::std::primitive::usize; #many_count]), #runtime::BuildError>
             {
                 #tag_layout_trigger
                 let __layout = ::std::alloc::Layout::new::<Self>();
@@ -675,19 +682,19 @@ fn generate_owner(
         unsafe impl #impl_generics #runtime::__private::Storage for #storage #ty_generics #where_clause {
             fn ref_count(&self) -> &#runtime::__private::RefCount { &self.__count }
             fn layout(&self) -> ::std::alloc::Layout {
-                Self::__datarc_layout([#(self.#len_fields as usize,)*])
+                Self::__datarc_layout([#(self.#len_fields as ::std::primitive::usize,)*])
                     .expect("validated datarc layout").0
             }
             unsafe fn drop_tail(__ptr: *mut Self) {
                 // SAFETY: caller is the last strong owner of initialized storage.
                 unsafe {
-                    let __lengths = [#((*__ptr).#len_fields as usize,)*];
+                    let __lengths = [#((*__ptr).#len_fields as ::std::primitive::usize,)*];
                     let (_, __offsets) = Self::__datarc_layout(__lengths).expect("validated datarc layout");
                     // Tuple drop glue destroys later tails even if an earlier
                     // element's destructor unwinds.
                     let __guards = (#(
                         #runtime::__private::TailDrop::new(::std::ptr::slice_from_raw_parts_mut(
-                            __ptr.cast::<u8>().add(__offsets[#many_indices]).cast::<#many_types>(),
+                            __ptr.cast::<::std::primitive::u8>().add(__offsets[#many_indices]).cast::<#many_types>(),
                             __lengths[#many_indices],
                         )),
                     )*);
@@ -742,7 +749,7 @@ fn generate_owner(
             /// Payload references must still obey their own lifetimes.
             #[allow(clippy::too_many_arguments)]
             #vis unsafe fn new_static(
-                #allocator: impl ::std::ops::FnOnce(::std::alloc::Layout) -> *mut u8,
+                #allocator: impl ::std::ops::FnOnce(::std::alloc::Layout) -> *mut ::std::primitive::u8,
                 #(#names: #param_types),*
             ) -> Self #hash_where {
                 // SAFETY: the caller guarantees permanent storage with the
@@ -763,7 +770,7 @@ fn generate_owner(
             // immortal storage must remain valid permanently on success.
             #[allow(clippy::too_many_arguments)]
             unsafe fn #constructor(
-                #allocator: impl ::std::ops::FnOnce(::std::alloc::Layout) -> ::std::ptr::NonNull<u8>,
+                #allocator: impl ::std::ops::FnOnce(::std::alloc::Layout) -> ::std::ptr::NonNull<::std::primitive::u8>,
                 #is_static: bool,
                 #(#names: #param_types),*
             ) -> ::std::result::Result<Self, #runtime::BuildError> #hash_where {
@@ -771,12 +778,12 @@ fn generate_owner(
                 #(#prepare_tails)*
                 let __reported_lengths = [#(::std::iter::ExactSizeIterator::len(&#many_inputs),)*];
                 #(
-                    let #len_vars: #length_types =
-                        <#length_types as ::std::convert::TryFrom<usize>>::try_from(__reported_lengths[#many_indices])
-                            .map_err(|_| #runtime::BuildError::LengthOverflow {
-                                field: stringify!(#length_names), len: __reported_lengths[#many_indices],
-                                length_type: stringify!(#length_types),
-                            })?;
+                    let #len_vars = <::std::primitive::#length_types as ::std::convert::TryFrom<_>>::try_from(
+                        __reported_lengths[#many_indices],
+                    ).map_err(|_| #runtime::BuildError::LengthOverflow {
+                        field: ::std::stringify!(#length_names), len: __reported_lengths[#many_indices],
+                        length_type: ::std::stringify!(#length_types),
+                    })?;
                 )*
                 let (__layout, __offsets) = #storage_expr ::__datarc_layout(__reported_lengths)?;
                 let __allocation = #allocator(__layout);
@@ -784,7 +791,7 @@ fn generate_owner(
                 // allocation guard before calling any user iterator code.
                 unsafe {
                     __allocation.cast::<#storage #ty_generics>().as_ptr().write(#storage {
-                        __count: #runtime::__private::RefCount::default(),
+                        __count: <#runtime::__private::RefCount as ::std::default::Default>::default(),
                         #tag_init
                         #(#len_fields: #len_vars,)*
                         __values: (#(#once_inputs,)*),
@@ -826,7 +833,7 @@ fn generate_owner(
         #tagged_record_impl
 
         impl #impl_generics ::std::clone::Clone for #name #ty_generics #where_clause {
-            fn clone(&self) -> Self { Self { __datarc: self.__datarc.clone() } }
+            fn clone(&self) -> Self { Self { __datarc: ::std::clone::Clone::clone(&self.__datarc) } }
         }
     })
 }

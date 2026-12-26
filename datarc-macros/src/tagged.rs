@@ -1,5 +1,7 @@
+use super::scope::{self, InChild};
 use proc_macro2::{Literal, TokenStream};
 use quote::{format_ident, quote};
+use syn::visit_mut::VisitMut;
 use syn::{
     punctuated::Punctuated, spanned::Spanned, Fields, GenericParam, Ident, ItemEnum, LifetimeParam,
     Path, Token, Type,
@@ -75,7 +77,9 @@ fn parse_derives(
     Ok(kept)
 }
 
-pub(super) fn expand(args: TokenStream, item: ItemEnum) -> syn::Result<TokenStream> {
+pub(super) fn expand(args: TokenStream, mut item: ItemEnum) -> syn::Result<TokenStream> {
+    let outer_vis = item.vis.clone();
+    InChild.visit_item_enum_mut(&mut item);
     let mut option_attrs = Vec::new();
     if !args.is_empty() {
         option_attrs.push(syn::parse_quote!(#[datarc(#args)]));
@@ -173,7 +177,7 @@ pub(super) fn expand(args: TokenStream, item: ItemEnum) -> syn::Result<TokenStre
 
     let name = &item.ident;
     let vis = &item.vis;
-    let repr_ty = repr_ty.unwrap_or_else(|| format_ident!("u8"));
+    let repr = repr_ty.unwrap_or_else(|| format_ident!("u8"));
     let owned_name = owned_name.unwrap_or_else(|| format_ident!("{name}Enum"));
     let tag_name = tag_name.unwrap_or_else(|| format_ident!("{name}Tag"));
 
@@ -198,12 +202,12 @@ pub(super) fn expand(args: TokenStream, item: ItemEnum) -> syn::Result<TokenStre
             "tagged requires at least one variant",
         ));
     }
-    if let Some(max) = repr_max_variants(&repr_ty) {
+    if let Some(max) = repr_max_variants(&repr) {
         if item.variants.len() > max {
             return Err(syn::Error::new(
                 item.span(),
                 format!(
-                    "tagged enum has {} variants, exceeding the {} capacity of `{repr_ty}`",
+                    "tagged enum has {} variants, exceeding the {} capacity of `{repr}`",
                     item.variants.len(),
                     max
                 ),
@@ -416,6 +420,7 @@ pub(super) fn expand(args: TokenStream, item: ItemEnum) -> syn::Result<TokenStre
         }
     });
     // Handle assertions, methods, and drop dispatch.
+    let repr_ty = quote!(::std::primitive::#repr);
     let tag_asserts = record_variants.iter().map(|v| {
         let ident = v.ident;
         let ty = v.record_ty.unwrap();
@@ -471,7 +476,7 @@ pub(super) fn expand(args: TokenStream, item: ItemEnum) -> syn::Result<TokenStre
                 #owned_name::#ident(__value) => <#ty as #runtime::TaggedRecord>::into_raw(__value)
             },
             None => quote! {
-                #owned_name::#ident => #tag_name::#ident.__datarc_unit_ptr()
+                #owned_name::#ident => #tag_name::__datarc_unit_ptr(#tag_name::#ident)
             },
         }
     });
@@ -502,7 +507,7 @@ pub(super) fn expand(args: TokenStream, item: ItemEnum) -> syn::Result<TokenStre
 
                 #[inline]
                 fn try_from(__value: #name #handle_args) -> ::std::result::Result<Self, Self::Error> {
-                    if __value.tag() == #tag_name::#ident {
+                    if <#name #handle_args>::tag(&__value) == #tag_name::#ident {
                         let __this = ::std::mem::ManuallyDrop::new(__value);
                         // SAFETY: tag verified #ty; handle is disarmed and transfers ownership.
                         ::std::result::Result::Ok(unsafe {
@@ -522,7 +527,7 @@ pub(super) fn expand(args: TokenStream, item: ItemEnum) -> syn::Result<TokenStre
 
                 #[inline]
                 fn try_from(__value: &#ref_lifetime #name #handle_args) -> ::std::result::Result<Self, Self::Error> {
-                    let __tag = __value.tag();
+                    let __tag = <#name #handle_args>::tag(__value);
                     if __tag == #tag_name::#ident {
                         // SAFETY: tag verified #ty; handle and #ty share transparent NonNull layout.
                         ::std::result::Result::Ok(unsafe {
@@ -586,7 +591,7 @@ pub(super) fn expand(args: TokenStream, item: ItemEnum) -> syn::Result<TokenStre
     let owned_params = &owned_generics.params;
     let handle_params = &handle_generics.params;
 
-    Ok(quote! {
+    let body = quote! {
         /// Discriminant enum for [`#name`].
         #[derive(
             ::std::marker::Copy,
@@ -598,12 +603,12 @@ pub(super) fn expand(args: TokenStream, item: ItemEnum) -> syn::Result<TokenStre
             ::std::cmp::Ord,
             ::std::hash::Hash,
         )]
-        #[repr(#repr_ty)]
+        #[repr(#repr)]
         #vis enum #tag_name {
             #(#tag_variant_decls,)*
         }
 
-        // SAFETY: #tag_name is a fieldless #[repr(#repr_ty)] enum.
+        // SAFETY: #tag_name is a fieldless #[repr(#repr)] enum.
         unsafe impl #runtime::Tag for #tag_name {
             type Repr = #repr_ty;
         }
@@ -696,7 +701,7 @@ pub(super) fn expand(args: TokenStream, item: ItemEnum) -> syn::Result<TokenStre
             ) -> #result_ty {
                 // SAFETY: self retains its strong reference. The callback only sees
                 // a shared borrow, and the temporary never drops, even on unwind.
-                let __value = ::std::mem::ManuallyDrop::new(unsafe { self.__datarc_enum() });
+                let __value = ::std::mem::ManuallyDrop::new(unsafe { Self::__datarc_enum(self) });
                 __f(&__value)
             }
 
@@ -705,7 +710,7 @@ pub(super) fn expand(args: TokenStream, item: ItemEnum) -> syn::Result<TokenStre
             #vis fn into_enum(self) -> #owned_name #handle_args {
                 let __this = ::std::mem::ManuallyDrop::new(self);
                 // SAFETY: the disarmed handle transfers its strong reference.
-                unsafe { __this.__datarc_enum() }
+                unsafe { Self::__datarc_enum(&__this) }
             }
 
             /// Clone the underlying record into an ordinary owning enum.
@@ -719,7 +724,7 @@ pub(super) fn expand(args: TokenStream, item: ItemEnum) -> syn::Result<TokenStre
             #[inline]
             unsafe fn __datarc_enum(&self) -> #owned_name #handle_args {
                 let __ptr = self.__ptr.get();
-                match self.tag() {
+                match Self::tag(self) {
                     #(#into_enum_arms,)*
                 }
             }
@@ -727,7 +732,7 @@ pub(super) fn expand(args: TokenStream, item: ItemEnum) -> syn::Result<TokenStre
             #[cold]
             #[inline(never)]
             unsafe fn __datarc_drop_cold(&mut self) {
-                match self.tag() {
+                match Self::tag(self) {
                     #(#drop_cold_arms)*
                 }
             }
@@ -755,7 +760,7 @@ pub(super) fn expand(args: TokenStream, item: ItemEnum) -> syn::Result<TokenStre
                 // and self owns one strong reference unit.
                 if unsafe { #runtime::__private::release_tagged_ptr(self.__ptr.get()) } {
                     // SAFETY: refcount reached zero with Acquire synchronization.
-                    unsafe { self.__datarc_drop_cold() };
+                    unsafe { Self::__datarc_drop_cold(self) };
                 }
             }
         }
@@ -802,7 +807,12 @@ pub(super) fn expand(args: TokenStream, item: ItemEnum) -> syn::Result<TokenStre
 
         #(#variant_conversions)*
         #trait_impls
-    })
+    };
+    Ok(scope::wrap(
+        &outer_vis,
+        &[name, &owned_name, &tag_name],
+        body,
+    ))
 }
 
 /// Forward comparisons to the payload, including a custom PartialEq::ne.

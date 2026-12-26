@@ -141,23 +141,39 @@ fn every_method_uses_the_custom_owner_implementation() {
     }
 }
 
-#[datarc::packed]
-#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[datarc::record(tag = ValueTag::Key)]
+struct Key {
+    key: u8,
+    ne_calls: std::cell::Cell<usize>,
+}
+
+impl PartialEq for Key {
+    fn eq(&self, other: &Self) -> bool {
+        self.key() == other.key()
+    }
+
+    #[allow(clippy::partialeq_ne_impl)]
+    fn ne(&self, other: &Self) -> bool {
+        self.ne_calls().set(self.ne_calls().get() + 1);
+        self.key() != other.key()
+    }
+}
+
+#[datarc::tagged]
+#[derive(PartialEq)]
 enum Value {
-    First(Record),
-    Second(Record),
+    Empty,
+    Key(Key),
 }
 
 #[test]
-fn enum_traits_delegate_without_changing_ownership() {
-    let first = ValuePacked::from(Value::First(Record::new(1, [2])));
-    let equal = first.clone();
-    let second = ValuePacked::from(Value::Second(Record::new(0, [])));
-    assert_eq!(first, equal);
-    assert!(first < second);
-    assert_eq!(first.cmp(&second), Ordering::Less);
-    assert_eq!(first.partial_cmp(&equal), Some(Ordering::Equal));
-    assert_eq!(format!("{first:?}"), first.with_enum(|v| format!("{v:?}")));
-    drop(equal);
-    assert!(matches!(first.into_enum(), Value::First(_)));
+fn tagged_inequality_forwards_to_the_record_method() {
+    let key = Key::new(1, 0.into());
+    let a = Value::from(&key);
+    let b = Value::from(Key::new(2, 0.into()));
+    assert!(a != Value::from(ValueEnum::Empty));
+    assert_eq!(key.ne_calls().get(), 0);
+    assert!(a != b);
+    assert!(a.into_enum() != b.into_enum());
+    assert_eq!(key.ne_calls().get(), 2);
 }

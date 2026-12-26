@@ -85,21 +85,21 @@ enum Expr {
 }
 
 fn eval(expr: &Expr) -> i64 {
-    match expr.as_enum() {
-        ExprRef::Unit | ExprRef::False => 0,
-        ExprRef::True => 1,
-        ExprRef::Int(lit) => *lit.value(),
-        ExprRef::Ident(_) => 0,
-        ExprRef::Unary(u) => match u.op() {
+    expr.with_enum(|value| match value {
+        ExprEnum::Unit | ExprEnum::False => 0,
+        ExprEnum::True => 1,
+        ExprEnum::Int(lit) => *lit.value(),
+        ExprEnum::Ident(_) => 0,
+        ExprEnum::Unary(u) => match u.op() {
             UnOp::Neg => -eval(u.operand()),
         },
-        ExprRef::Binary(b) => match b.op() {
+        ExprEnum::Binary(b) => match b.op() {
             BinOp::Add => eval(b.lhs()) + eval(b.rhs()),
             BinOp::Mul => eval(b.lhs()) * eval(b.rhs()),
         },
-        ExprRef::Call(c) => c.args().iter().map(eval).sum(),
-        ExprRef::Block(b) => b.result().as_ref().map_or(0, eval),
-    }
+        ExprEnum::Call(c) => c.args().iter().map(eval).sum(),
+        ExprEnum::Block(b) => b.result().as_ref().map_or(0, eval),
+    })
 }
 
 fn hash_of(v: &impl Hash) -> u64 {
@@ -133,7 +133,7 @@ fn recursive_compiler_ast_sharing_and_hash_consing() {
     assert!(!dag.ptr_eq(&dag2));
     assert_eq!(dag, dag2);
     assert_eq!(hash_of(&dag), hash_of(&dag2));
-    assert_eq!(hash_of(&dag), hash_of(&dag.as_enum()));
+    assert_eq!(hash_of(&dag), dag.with_enum(hash_of));
     assert_eq!(hash_of(&dag), hash_of(&dag.to_enum()));
 
     // Intern into a HashSet to deduplicate structurally equal expressions.
@@ -158,16 +158,13 @@ fn recursive_compiler_ast_sharing_and_hash_consing() {
     .into();
     assert_eq!(eval(&block), 3);
 
-    // Borrowed string escapes through nested `as_enum()` calls.
+    // Each borrowed conversion preserves the lifetime of the enclosing handle.
     fn callee_name(expr: &Expr) -> Option<&str> {
-        match expr.as_enum() {
-            ExprRef::Block(b) => b.result().as_ref().and_then(callee_name),
-            ExprRef::Call(c) => match c.callee().as_enum() {
-                ExprRef::Ident(id) => Some(id.name()),
-                _ => None,
-            },
-            _ => None,
+        if let Ok(block) = <&Block>::try_from(expr) {
+            return block.result().as_ref().and_then(callee_name);
         }
+        let call = <&Call>::try_from(expr).ok()?;
+        Some(<&Ident>::try_from(call.callee()).ok()?.name())
     }
     assert_eq!(callee_name(&block), Some("sum"));
 }

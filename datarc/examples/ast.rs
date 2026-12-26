@@ -54,25 +54,21 @@ enum Expr {
 }
 
 fn eval(expr: &Expr) -> i64 {
-    match expr.as_enum() {
-        ExprRef::Unit | ExprRef::Ident(_) => 0,
-        ExprRef::Int(lit) => *lit.value(),
-        ExprRef::Binary(bin) => match bin.op() {
+    expr.with_enum(|value| match value {
+        ExprEnum::Unit | ExprEnum::Ident(_) => 0,
+        ExprEnum::Int(lit) => *lit.value(),
+        ExprEnum::Binary(bin) => match bin.op() {
             BinOp::Add => eval(bin.lhs()) + eval(bin.rhs()),
             BinOp::Mul => eval(bin.lhs()) * eval(bin.rhs()),
         },
-        ExprRef::Call(call) => call.args().iter().map(eval).sum(),
-    }
+        ExprEnum::Call(call) => call.args().iter().map(eval).sum(),
+    })
 }
 
 fn callee_name(expr: &Expr) -> Option<&str> {
-    match expr.as_enum() {
-        ExprRef::Call(call) => match call.callee().as_enum() {
-            ExprRef::Ident(ident) => Some(ident.name()),
-            _ => None,
-        },
-        _ => None,
-    }
+    let call = <&Call>::try_from(expr).ok()?;
+    let ident = <&Ident>::try_from(call.callee()).ok()?;
+    Some(ident.name())
 }
 
 fn main() {
@@ -90,7 +86,8 @@ fn main() {
 
     let mut interner = HashSet::new();
     assert!(interner.insert(four.clone()));
-    let duplicate: Expr = Binary::new(BinOp::Add, IntLit::new(2).into(), IntLit::new(2).into()).into();
+    let duplicate: Expr =
+        Binary::new(BinOp::Add, IntLit::new(2).into(), IntLit::new(2).into()).into();
     assert!(!interner.insert(duplicate));
     println!("{call:?} => {}", eval(&call));
 }

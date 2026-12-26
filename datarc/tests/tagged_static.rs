@@ -78,6 +78,10 @@ fn static_tagged_records_and_unit_variants_are_immortal() {
     };
     let static_val = StaticVal::from(static_rec);
     assert_eq!(static_val.tag(), StaticValTag::Payload);
+    static_val.with_enum(|value| match value {
+        StaticValEnum::Payload(payload) => assert_eq!(payload.items().len(), 2),
+        _ => unreachable!(),
+    });
 
     // Unit variants are permanently allocated and share identical addresses per variant.
     let null1 = StaticVal::from(StaticValEnum::Null);
@@ -91,10 +95,7 @@ fn static_tagged_records_and_unit_variants_are_immortal() {
     assert_eq!(t.tag(), StaticValTag::True);
     assert_eq!(f.tag(), StaticValTag::False);
 
-    let heap_val = StaticVal::from(StaticPayload::new(
-        Probe(&HEAP_DROPS),
-        [Probe(&HEAP_DROPS)],
-    ));
+    let heap_val = StaticVal::from(StaticPayload::new(Probe(&HEAP_DROPS), [Probe(&HEAP_DROPS)]));
 
     // Concurrent clones and drops of static handle and unit variants.
     std::thread::scope(|scope| {

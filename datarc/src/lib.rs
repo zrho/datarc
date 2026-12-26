@@ -3,7 +3,7 @@
 
 extern crate self as datarc;
 
-pub use datarc_macros::{packed, record, tagged};
+pub use datarc_macros::{record, tagged};
 
 #[cfg(doctest)]
 mod compile_checks;
@@ -66,7 +66,8 @@ pub unsafe trait Tag: Copy + Eq + Ord + std::hash::Hash + std::fmt::Debug + 'sta
 ///   before publication and never mutated afterward.
 /// - `into_raw` must transfer one ownership unit without changing reference
 ///   counts; `from_raw` must restore that unit without changing reference
-///   counts.
+///   counts. A temporarily restored owner must also support shared access
+///   while the original ownership unit stays alive.
 /// - `drop_last` must destroy and deallocate a uniquely owned, non-static
 ///   allocation whose reference count has already reached zero.
 pub unsafe trait TaggedRecord: Clone {
@@ -81,7 +82,8 @@ pub unsafe trait TaggedRecord: Clone {
     ///
     /// # Safety
     /// The pointer must come from this type's `into_raw` and its ownership unit
-    /// must still be alive.
+    /// must still be alive. Either take over that unit or suppress destruction
+    /// and allow only shared access while the original unit stays alive.
     unsafe fn from_raw(ptr: std::ptr::NonNull<()>) -> Self;
 
     /// Destroy and deallocate a uniquely owned, non-static allocation whose
@@ -92,29 +94,6 @@ pub unsafe trait TaggedRecord: Clone {
     /// storage, and the caller must have just performed the final strong
     /// release (with Acquire synchronization) so no other owners exist.
     unsafe fn drop_last(ptr: std::ptr::NonNull<()>);
-}
-
-/// An owning, thin pointer that can be stored in a packed enum.
-///
-/// Generated `record` owners implement this trait automatically.
-///
-/// # Safety
-/// `into_raw` must transfer one ownership unit to a non-null pointer whose address
-/// is divisible by 16, preserving provenance. `from_raw` must restore that unit
-/// without changing reference counts. Round trips must preserve the value and
-/// its drop behavior. Shared access to a temporarily restored owner must be valid
-/// while the original ownership unit remains alive (as for `Arc`).
-pub unsafe trait PackedPointer: Clone {
-    fn into_raw(self) -> std::ptr::NonNull<()>;
-
-    /// Restore an ownership unit previously transferred by `into_raw`.
-    ///
-    /// # Safety
-    /// The pointer must come from this type's `into_raw`, with all tag bits
-    /// removed, and its ownership unit must still be alive. The caller must
-    /// either take over that unit or suppress destruction of the restored value
-    /// and limit its use to shared access while the original unit stays alive.
-    unsafe fn from_raw(ptr: std::ptr::NonNull<()>) -> Self;
 }
 
 /// Record construction failed validation.

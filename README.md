@@ -8,8 +8,9 @@ variants into an enum. Cloning an owner shares its allocation.
 ## Records
 
 `#[datarc::record]` turns a struct with named fields into a shared owner
-with the same name. Pass values to `new` in declaration order. Each getter
-has the name and visibility of its field.
+with the same name. The generated `new` constructor takes one argument per
+field in declaration order. Each getter borrows its field and has the same
+name and visibility.
 
 ```rust
 #[datarc::record]
@@ -64,13 +65,13 @@ unless the record uses [static storage](#static-storage).
 
 ## Enums
 
-Given `enum Expr`, `#[datarc::tagged]` generates three types. Store the
-handle `Expr`, match on the owning enum `ExprEnum`, or inspect just the
-variant with `ExprTag`.
+`#[datarc::tagged]` accepts unit variants and tuple variants that hold a
+single record. Each record type can appear in only one variant. The enum
+and its records must be declared at module scope.
 
-Declare the enum and its records at module scope. Use unit variants or
-tuple variants that each hold one distinct record type. Set each record's
-`tag` to the corresponding variant of `ExprTag`.
+For `enum Expr`, the macro generates a pointer-sized handle (`Expr`), an
+owning enum for pattern matching (`ExprEnum`), and a tag enum that identifies
+the variant (`ExprTag`). Each record's `tag` names its variant in `ExprTag`.
 
 ```rust
 #[datarc::record(tag = ExprTag::Literal)]
@@ -117,10 +118,10 @@ impl ExprEnum {
 ```
 
 `expr.with_enum(f)` passes a temporary `&ExprEnum` to `f` without allocating
-or changing the reference count. To keep an `ExprEnum`, use `expr.to_enum()`
-to share ownership or `expr.into_enum()` to transfer it. Convert back with
-`Expr::from(owned)`. Unit variants like `Expr::from(ExprEnum::Zero)` use
-static storage.
+or changing the reference count. `expr.to_enum()` returns an `ExprEnum` that
+shares ownership with `expr`, while `expr.into_enum()` consumes the handle and
+transfers ownership. `Expr::from(owned)` converts the enum back to a handle.
+Unit variants like `Expr::from(ExprEnum::Zero)` use static storage.
 
 `<&Number>::try_from(&expr)` borrows the record or returns the actual tag
 in `Err`. `Number::try_from(expr)` takes ownership or returns the original
@@ -128,15 +129,16 @@ handle in `Err`.
 
 ## Advanced usage
 
-Pass options to `#[datarc::record(...)]` or `#[datarc::tagged(...)]` directly
-or in a separate `#[datarc(...)]` below the macro. For field options, place
-`#[datarc(...)]` on the field.
+Both `#[datarc::record]` and `#[datarc::tagged]` accept options as macro
+arguments or in a separate `#[datarc(...)]` attribute below the macro.
+Field options belong in a `#[datarc(...)]` attribute on the field.
 
 ### Standard traits
 
-Place `#[derive(...)]` after the macro. On a record, derived `PartialEq`
-compares field values, so two separately allocated records can be equal.
-On a tagged enum, the derives apply to both the handle and the owning enum.
+The `#[derive(...)]` attribute follows the macro. On a record, derived
+`PartialEq` compares field values, so two separately allocated records can
+be equal. On a tagged enum, the derives apply to both the handle and the
+owning enum.
 
 ```rust
 #[datarc::record]
@@ -216,8 +218,8 @@ let key = Key::new([1, 2, 3]);
 assert_eq!(key.cached_hash(), key.clone().cached_hash());
 ```
 
-Omit `hasher` to use `DefaultHasher`, or specify a type that implements
-`Hasher + Default`.
+The `hasher` option defaults to `std::hash::DefaultHasher` and accepts any
+type that implements `Hasher + Default`.
 
 ### Equality shortcuts
 
@@ -271,10 +273,11 @@ The unsafe constructor `new_static` creates a permanent record at runtime.
 Cloning and dropping it skip reference-count updates. Borrowed fields
 retain their original lifetimes.
 
-Pass an allocator of type `impl FnOnce(std::alloc::Layout) -> *mut u8`
-before the usual constructor arguments. The allocator must provide unique,
-writable storage of the requested size and alignment. After construction
-succeeds, you must never free, reuse, or externally modify that storage.
+The first argument is an allocator of type
+`impl FnOnce(std::alloc::Layout) -> *mut u8`. The remaining arguments match
+`new`. The allocator must provide unique, writable storage of the requested
+size and alignment. After construction succeeds, you must never free, reuse,
+or externally modify that storage.
 
 ```rust
 #[datarc::record]

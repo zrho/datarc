@@ -3,7 +3,7 @@
 use std::alloc::Layout;
 use std::cell::{Cell, UnsafeCell};
 use std::mem::MaybeUninit;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 
 #[repr(align(256))]
 struct Bytes([MaybeUninit<u8>; 4096]);
@@ -35,10 +35,10 @@ impl Arena {
 
     /// # Safety
     /// The arena must contain a successfully initialized record header.
-    unsafe fn count(&self) -> usize {
+    unsafe fn count(&self) -> u32 {
         // SAFETY: generated repr(C) headers start with a transparent RefCount
-        // containing AtomicUsize; the buffer remains live and aligned forever.
-        unsafe { (&*self.bytes.get().cast::<AtomicUsize>()).load(Ordering::Relaxed) }
+        // containing AtomicU32; the buffer remains live and aligned forever.
+        unsafe { (&*self.bytes.get().cast::<AtomicU32>()).load(Ordering::Relaxed) }
     }
 }
 
@@ -97,7 +97,7 @@ fn static_records_mix_with_counted_records_and_never_drop_their_contents() {
     assert_eq!(permanent.aligned().as_ptr() as usize % 128, 0);
     drop(shared);
     // SAFETY: new_static has completed header initialization.
-    assert_eq!(unsafe { ARENA.count() }, usize::MAX);
+    assert_eq!(unsafe { ARENA.count() }, u32::MAX);
     for _ in 0..32 {
         drop(permanent.clone());
     }
@@ -108,7 +108,7 @@ fn static_records_mix_with_counted_records_and_never_drop_their_contents() {
     drop(permanent);
     assert_eq!(IMMORTAL_DROPS.load(Ordering::Relaxed), 0);
     // SAFETY: immortal contents remain initialized after every handle is dropped.
-    assert_eq!(unsafe { ARENA.count() }, usize::MAX);
+    assert_eq!(unsafe { ARENA.count() }, u32::MAX);
 }
 
 /// Checks that concurrent cloning and dropping of static owners leaves the immortal
@@ -134,7 +134,7 @@ fn concurrent_static_clones_and_drops_leave_the_sentinel_unchanged() {
     drop(owner);
     assert_eq!(DROPS.load(Ordering::Relaxed), 0);
     // SAFETY: the immortal header remains initialized in the arena.
-    assert_eq!(unsafe { ARENA.count() }, usize::MAX);
+    assert_eq!(unsafe { ARENA.count() }, u32::MAX);
 }
 
 struct Short<I>(I);

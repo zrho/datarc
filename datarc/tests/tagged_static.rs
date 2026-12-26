@@ -3,7 +3,7 @@
 use std::alloc::Layout;
 use std::cell::UnsafeCell;
 use std::mem::MaybeUninit;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 
 #[repr(align(256))]
 struct Bytes([MaybeUninit<u8>; 4096]);
@@ -32,9 +32,9 @@ impl Arena {
         unsafe { (*self.bytes.get()).0.as_mut_ptr().cast() }
     }
 
-    unsafe fn count(&self) -> usize {
-        // SAFETY: generated repr(C) headers start with RefCount(AtomicUsize).
-        unsafe { (&*self.bytes.get().cast::<AtomicUsize>()).load(Ordering::Relaxed) }
+    unsafe fn count(&self) -> u32 {
+        // SAFETY: generated repr(C) headers start with RefCount(AtomicU32).
+        unsafe { (&*self.bytes.get().cast::<AtomicU32>()).load(Ordering::Relaxed) }
     }
 }
 
@@ -129,8 +129,8 @@ fn static_tagged_records_and_unit_variants_are_immortal() {
     assert_eq!(restored.items().len(), 2);
     drop(restored);
     assert_eq!(STATIC_DROPS.load(Ordering::Relaxed), 0);
-    // SAFETY: ARENA remains initialized forever with STATIC_REFCOUNT sentinel.
-    assert_eq!(unsafe { ARENA.count() }, usize::MAX);
+    // SAFETY: ARENA remains initialized forever with the immortal sentinel.
+    assert_eq!(unsafe { ARENA.count() }, u32::MAX);
 }
 
 #[test]

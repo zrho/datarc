@@ -6,7 +6,7 @@ use std::cmp::Ordering;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::rc::Rc;
-use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering as AtomicOrdering};
 use std::sync::Arc;
 
 struct Counted(Arc<AtomicUsize>);
@@ -121,15 +121,15 @@ fn ownership_escaping_borrows_and_conversions() {
 /// Checks that consuming conversions do not change the reference count at offset 0.
 #[test]
 fn consuming_conversions_do_not_update_refcount() {
-    let raw_count = |handle: &Value| -> usize {
+    let raw_count = |handle: &Value| -> u32 {
         // Clone a pointer to observe the atomic refcount at offset 0.
         let cloned = handle.clone();
         let ptr = match cloned.into_enum() {
             ValueEnum::Numbers(n) => n.into_raw(),
             _ => unreachable!(),
         };
-        // SAFETY: offset 0 holds RefCount(AtomicUsize); ptr owns one unit.
-        let count = unsafe { (&*ptr.cast::<AtomicUsize>().as_ptr()).load(AtomicOrdering::Relaxed) };
+        // SAFETY: offset 0 holds RefCount(AtomicU32); ptr owns one unit.
+        let count = unsafe { (&*ptr.cast::<AtomicU32>().as_ptr()).load(AtomicOrdering::Relaxed) };
         // Restore and drop the temporary unit.
         // SAFETY: ptr came from Numbers::into_raw above.
         drop(unsafe { Numbers::from_raw(ptr) });

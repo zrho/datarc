@@ -144,41 +144,56 @@ pub mod __private {
     use std::alloc::{alloc, dealloc, handle_alloc_error, Layout};
     use std::marker::PhantomData;
     use std::ptr::{self, NonNull};
-    use std::sync::atomic::{fence, AtomicUsize, Ordering};
+    use std::sync::atomic::{fence, AtomicU32, Ordering};
 
-    const STATIC_REFCOUNT: usize = usize::MAX;
+    // Static allocations start here. Counted allocations become immortal
+    // when an increment reaches this value.
+    const IMMORTAL_REFCOUNT: u32 = u32::MAX;
 
     /// Its atomic is private so safe code cannot corrupt a live reference count.
     #[repr(transparent)]
-    pub struct RefCount(AtomicUsize);
+    pub struct RefCount(AtomicU32);
 
     impl RefCount {
         pub const fn new_static() -> Self {
-            Self(AtomicUsize::new(STATIC_REFCOUNT))
+            Self(AtomicU32::new(IMMORTAL_REFCOUNT))
         }
 
-        /// Increment a non-static reference count.
+        /// Return the previous count, leaving immortal allocations untouched.
+        #[inline]
+        fn update(&self, order: Ordering, next: impl Fn(u32) -> u32) -> u32 {
+            let mut spins = 1;
+            loop {
+                let count = self.0.load(Ordering::Relaxed);
+                if count == IMMORTAL_REFCOUNT
+                    || self
+                        .0
+                        .compare_exchange_weak(count, next(count), order, Ordering::Relaxed)
+                        .is_ok()
+                {
+                    return count;
+                }
+
+                // Give competing owners time to finish before reloading the count.
+                // Bound each pause even when many threads share one allocation.
+                for _ in 0..spins {
+                    std::hint::spin_loop();
+                }
+                spins = (spins * 2).min(512);
+            }
+        }
+
+        /// Increment until the allocation becomes immortal.
         #[inline]
         fn inc(&self) {
-            // The sentinel is fixed before publication, so a relaxed load is
-            // sufficient and immortal allocations never perform a count update.
-            if self.0.load(Ordering::Relaxed) != STATIC_REFCOUNT {
-                let old = self.0.fetch_add(1, Ordering::Relaxed);
-                // Bound the count well below wraparound, including racing clones.
-                if old >= isize::MAX as usize {
-                    std::process::abort();
-                }
-            }
+            self.update(Ordering::Relaxed, |n| n + 1);
         }
 
-        /// Decrement a non-static reference count. Returns `true` (after an
-        /// Acquire fence) iff this call released the last strong owner.
+        /// Release one owner unless the allocation is immortal. Returns `true`
+        /// after an Acquire fence only for the last strong owner.
         #[inline]
         fn dec(&self) -> bool {
-            if self.0.load(Ordering::Relaxed) == STATIC_REFCOUNT {
-                return false;
-            }
-            if self.0.fetch_sub(1, Ordering::Release) != 1 {
+            if self.update(Ordering::Release, |n| n - 1) != 1 {
                 return false;
             }
             fence(Ordering::Acquire);
@@ -188,8 +203,36 @@ pub mod __private {
 
     impl Default for RefCount {
         fn default() -> Self {
-            Self(AtomicUsize::new(1))
+            Self(AtomicU32::new(1))
         }
+    }
+
+    #[test]
+    fn reaching_the_count_limit_permanently_disables_updates() {
+        let count = RefCount(AtomicU32::new(u32::MAX - 1));
+        assert!(!count.dec());
+        assert_eq!(count.0.load(Ordering::Relaxed), u32::MAX - 2);
+        count.inc();
+        assert_eq!(count.0.load(Ordering::Relaxed), u32::MAX - 1);
+
+        count.inc();
+        assert_eq!(count.0.load(Ordering::Relaxed), u32::MAX);
+        assert!(!count.dec());
+        assert_eq!(count.0.load(Ordering::Relaxed), u32::MAX);
+        count.inc();
+        assert_eq!(count.0.load(Ordering::Relaxed), u32::MAX);
+    }
+
+    #[test]
+    fn pending_release_observes_saturation_on_retry() {
+        let count = RefCount(AtomicU32::new(u32::MAX - 1));
+        let previous = count.update(Ordering::Release, |n| {
+            // Simulate a clone winning the race between the load and the CAS.
+            count.inc();
+            n - 1
+        });
+        assert_eq!(previous, u32::MAX);
+        assert_eq!(count.0.load(Ordering::Relaxed), u32::MAX);
     }
 
     /// Pointer wrapper for tagged enum handles whose `Send`/`Sync` auto-traits
@@ -294,9 +337,9 @@ pub mod __private {
     }
 
     /// # Safety
-    /// Implementations must return the same count and allocation layout for the
-    /// lifetime of an allocation. An immortal count must never change to or from
-    /// a counted value after publication. `drop_tail` must drop exactly the
+    /// Implementations must return the same `RefCount` and allocation layout for
+    /// the lifetime of an allocation. After publication, only the reference
+    /// counting operations may change the count. `drop_tail` must drop exactly the
     /// initialized trailing elements, without destroying the header or freeing
     /// the allocation.
     /// The header's Send/Sync and drop-check behavior must include all tail types.

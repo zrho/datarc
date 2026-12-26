@@ -4,7 +4,7 @@ use datarc::BuildError;
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::mem::{align_of, size_of, size_of_val};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier};
 
 // Observe the allocation made by a constructor without opening up its header.
@@ -117,7 +117,7 @@ struct AlignedZst;
 fn accessor_offsets_match_checked_layout_across_padding_and_zero_sized_arrays() {
     #[repr(C)]
     struct Header {
-        count: AtomicUsize,
+        count: AtomicU32,
         values: (u8, bool),
         lengths: [usize; 3],
     }
